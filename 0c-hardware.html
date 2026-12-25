@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self';
+  img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>0x0c hardware | 0xmetal</title>
+<meta name="description" content="Hardware inventory, BMC and IPMI lockdown, firmware updates,
+  Secure Boot, TPM, USB control, burn-in and decommissioning.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+<a href="index.html">0xmetal</a>
+<span>0x0c hardware</span>
+</header>
+<main>
+<h1><span>0x0c</span> hardware</h1>
+<p class="lede">The part a cloud hides from you. Under the operating system sit firmware, a
+management controller with its own network port, and ports someone can plug things into.</p>
+
+<div class="cols">
+<nav class="toc" aria-label="on this page">
+<a href="#inventory">inventory</a>
+<a href="#health">health</a>
+<a href="#bmc">BMC lockdown</a>
+<a href="#oob">out-of-band use</a>
+<a href="#firmware">firmware</a>
+<a href="#boot">Secure Boot, TPM</a>
+<a href="#bios">firmware settings</a>
+<a href="#usb">USB</a>
+<a href="#burnin">burn-in</a>
+<a href="#decom">decommission</a>
+</nav>
+<div class="doc">
+
+<section id="inventory">
+<h2>inventory</h2>
+<pre>dmidecode -t system | grep -E 'Manufacturer|Product|Serial'
+dmidecode -t bios | grep -E 'Vendor|Version|Release Date'
+dmidecode -t memory | grep -E 'Size|Locator|Part Number|Speed' | grep -v 'No Module'
+lscpu
+lspci -nnk                          <i># devices and the driver bound to each</i>
+lsusb -t
+lshw -short</pre>
+<p>Record serial numbers when the machine arrives. They are how you notice a swapped
+component, and what the vendor asks for on a warranty claim.</p>
+</section>
+
+<section id="health">
+<h2>health</h2>
+<pre>sensors                             <i># temperatures, fans, voltages (lm-sensors)</i>
+ipmitool sdr elist                  <i># the same, as the BMC sees it</i>
+ipmitool sel elist | tail -20       <i># hardware event log: ECC, PSU, fan, intrusion</i>
+
+<i># memory and CPU errors the kernel caught</i>
+journalctl -k | grep -iE 'mce|edac|hardware error|ecc'
+ras-mc-ctl --error-count
+grep . /sys/devices/system/edac/mc/mc*/ce_count /sys/devices/system/edac/mc/mc*/ue_count</pre>
+<p>Corrected memory errors (<code>ce</code>) that keep increasing on one module mean replace
+it soon. An uncorrected error (<code>ue</code>) means replace it now. Disks are in
+<a href="05-disks.html#smart">0x05</a>.</p>
+</section>
+
+<section id="bmc">
+<h2>BMC lockdown</h2>
+<p>The BMC (iDRAC, iLO, IPMI) is a separate computer inside the chassis. It can power the
+server off, mount an image, and sit at the keyboard and screen, whatever the operating system
+says. It runs old software and ships with default passwords. Treat its network port as the
+most dangerous one on the machine.</p>
+<ul>
+<li>Its port goes on a dedicated management network, reachable through a VPN alone. Never on
+the internet, never on the same segment as the servers' public interfaces.</li>
+<li>If the BMC shares a NIC with the host ("shared" or "failover" mode), switch it to the
+dedicated port, or it will show up on your production network.</li>
+<li>Change every default password. Remove or disable accounts you do not use.</li>
+<li>Turn off what you do not use: IPMI over LAN, SNMP, telnet, virtual media. Prefer the
+HTTPS interface and Redfish.</li>
+<li>Update its firmware on the same schedule as the operating system.</li>
+</ul>
+<pre><i># from the host itself, through the local interface</i>
+ipmitool mc info                    <i># firmware revision</i>
+ipmitool lan print 1                <i># address, source, VLAN</i>
+ipmitool user list 1                <i># who exists, who is enabled</i>
+
+ipmitool user set password <var>2</var>       <i># prompts; do this for every enabled user</i>
+ipmitool user disable <var>3</var>
+
+<i># IPMI over LAN off, if the web interface and Redfish cover your needs</i>
+ipmitool lan set 1 access off</pre>
+<pre class="w v"><i># from the internet: nothing. Scan only addresses you own.</i>
+sudo nmap -Pn -sU -p 623 <var>bmc-address</var>               <i># IPMI</i>
+nmap -Pn -p 22,80,443,5900,5901 <var>bmc-address</var>       <i># ssh, web, remote console</i>
+
+<i># "cipher zero" lets anyone in without a password; this must be refused</i>
+ipmitool -I lanplus -C 0 -H <var>bmc-address</var> -U <var>admin</var> -P x user list</pre>
+</section>
+
+<section id="oob">
+<h2>out-of-band use</h2>
+<p>From the management network. The password comes from the environment so it does not land
+in <code>ps</code> or your history.</p>
+<pre class="w">read -rs IPMI_PASSWORD &amp;&amp; export IPMI_PASSWORD
+alias bmc='ipmitool -I lanplus -H <var>bmc-address</var> -U <var>admin</var> -E'
+
+bmc chassis status
+bmc sol activate                    <i># serial console; leave with ~.</i>
+bmc chassis bootdev pxe             <i># next boot only: pxe, disk, cdrom, bios</i>
+bmc sel elist</pre>
+<h3>power <b class="t down">outage</b></h3>
+<pre class="w">bmc chassis power soft              <i># ask the OS to shut down cleanly</i>
+bmc chassis power cycle             <i># pull the plug and restore it: last resort</i></pre>
+</section>
+
+<section id="firmware">
+<h2>firmware</h2>
+<p>BIOS, BMC, NIC, disk and RAID controller firmware all have vulnerabilities and all get
+fixes. Nothing updates them unless you do.</p>
+<pre>fwupdmgr get-devices                <i># what can be updated from here</i>
+fwupdmgr refresh
+fwupdmgr get-updates</pre>
+<h3>apply <b class="t down">reboot</b></h3>
+<pre>fwupdmgr update</pre>
+<pre class="v">dmidecode -s bios-version
+ipmitool mc info | grep 'Firmware Revision'
+ethtool -i <var>eno1</var> | grep firmware
+smartctl -i /dev/<var>sda</var> | grep -i firmware</pre>
+<p>What fwupd does not cover comes from the vendor's site. Verify the vendor's checksum or
+signature before flashing, and never flash during a storm or on a single power feed.</p>
+</section>
+
+<section id="boot">
+<h2>Secure Boot, TPM</h2>
+<pre>[ -d /sys/firmware/efi ] &amp;&amp; echo UEFI || echo legacy-BIOS
+mokutil --sb-state                  <i># SecureBoot enabled</i>
+bootctl status 2&gt;/dev/null | head -20
+cat /sys/class/tpm/tpm0/tpm_version_major      <i># 2</i>
+
+<i># boot entries: anything you did not put there?</i>
+efibootmgr -v
+
+<i># keys enrolled to sign kernels and modules: each one can run code at boot</i>
+mokutil --list-enrolled | grep -E 'Subject:|Issuer:'</pre>
+<p>Secure Boot makes the firmware refuse a bootloader or kernel that is not signed by a key
+you trust, which blocks bootkits that survive a reinstall. Paired with a TPM-bound disk key
+(<a href="05-disks.html#unlock">0x05</a>) a tampered boot chain cannot unlock the disk.</p>
+</section>
+
+<section id="bios">
+<h2>firmware settings</h2>
+<p>Set once, in the setup screens, and check after every firmware update because updates
+reset them.</p>
+<ul>
+<li>Administrator password on the setup menu.</li>
+<li>Boot order: the system disk alone. Remove USB, optical and PXE unless you install by
+PXE.</li>
+<li>Secure Boot on. TPM on.</li>
+<li>VT-d or AMD-Vi (IOMMU) on: stops a rogue PCIe or Thunderbolt device from reading
+memory.</li>
+<li>Unused onboard devices off: serial ports, extra NICs, audio, wireless.</li>
+<li>"Restore on AC power loss": power on, so the server returns after an outage.</li>
+</ul>
+<pre class="v">dmesg | grep -iE 'DMAR|AMD-Vi|IOMMU' | head</pre>
+</section>
+
+<section id="usb">
+<h2>USB <b class="t lock">lockout</b></h2>
+<p>A USB port accepts keyboards that type by themselves and network adapters that reroute
+traffic. USBGuard allows the devices present today and blocks whatever is plugged in
+later. Generate the policy while the BMC's virtual keyboard is attached, or you lose the
+remote console.</p>
+<pre>apt install -y usbguard
+usbguard generate-policy &gt; /etc/usbguard/rules.conf
+systemctl enable --now usbguard</pre>
+<pre class="v">usbguard list-devices               <i># every line says "allow"</i>
+<i># plug in a USB stick: it appears as "block"</i></pre>
+<pre><i># let one device through, by its number in the list</i>
+usbguard allow-device <var>12</var></pre>
+</section>
+
+<section id="burnin">
+<h2>burn-in</h2>
+<p>Hardware fails early or late. Find the early failures before the server carries
+production. Run these for a day on a new or repaired machine.</p>
+<pre><i># CPU, memory and I/O pressure together; watch temperatures in a second terminal</i>
+stress-ng --cpu 0 --vm 2 --vm-bytes 75% --io 2 --timeout <var>12h</var> --metrics-brief
+watch -n 5 sensors
+
+<i># memory, from the running system (a memtest86+ boot is more thorough)</i>
+memtester <var>8G</var> 2
+
+<i># every disk: full surface self-test</i>
+smartctl -t long /dev/<var>sda</var></pre>
+<pre class="v"><i># prints nothing</i>
+journalctl -k -b | grep -iE 'mce|edac|i/o error|thermal'
+<i># no new events</i>
+ipmitool sel elist | tail
+<i># Completed without error</i>
+smartctl -l selftest /dev/<var>sda</var>
+</pre>
+</section>
+
+<section id="decom">
+<h2>decommission</h2>
+<p>A retired server still knows your secrets and is still trusted by your other systems, until
+you do all of this.</p>
+<ol>
+<li>Final backup, restore-tested, if the data is needed.</li>
+<li>Revoke what the server could use: its WireGuard peer, API tokens, database users, deploy
+keys, TLS certificates, backup repository credentials.</li>
+<li>Remove it from what trusts it: firewall allow-lists on other hosts, DNS, monitoring,
+load balancers, <code>known_hosts</code>.</li>
+<li><a href="05-disks.html#erase">Erase every disk</a>, including the boot device and any
+internal SD card or USB module.</li>
+<li>Clear the TPM: <code>tpm2_clear</code>, or from the firmware setup screen.</li>
+<li>Factory-reset the BMC and the firmware settings: they hold network details, user accounts
+and sometimes directory credentials.</li>
+<li>Update the inventory with serial numbers, erase method, date and who did it.</li>
+</ol>
+</section>
+
+</div>
+</div>
+</main>
+<footer class="foot">
+<a href="0b-backup.html" rel="prev">0x0b backup</a>
+<a href="index.html">index</a>
+<a href="0d-incident.html" rel="next">0x0d incident</a>
+</footer>
+</body>
+</html>

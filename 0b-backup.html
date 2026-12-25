@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self';
+  img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>0x0b backup | 0xmetal</title>
+<meta name="description" content="Encrypted backups with restic, append-only repositories,
+  database dumps, restore drills, and rescue-mode recovery.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+<a href="index.html">0xmetal</a>
+<span>0x0b backup</span>
+</header>
+<main>
+<h1><span>0x0b</span> backup</h1>
+<p class="lede">Backups exist for the day the server is gone or hostile. They must be
+encrypted, out of that server's reach, and proven by a restore you did yourself.</p>
+
+<div class="cols">
+<nav class="toc" aria-label="on this page">
+<a href="#rule">the rule</a>
+<a href="#restic">restic</a>
+<a href="#appendonly">append-only</a>
+<a href="#databases">databases</a>
+<a href="#rebuild">rebuild kit</a>
+<a href="#drill">restore drill</a>
+<a href="#rescue">rescue and chroot</a>
+<a href="#snapshot">before a risky change</a>
+</nav>
+<div class="doc">
+
+<section id="rule">
+<h2>the rule</h2>
+<p>3-2-1-1-0: three copies of the data, on two kinds of storage, one off-site, one that
+cannot be changed or deleted from the network, and zero errors in the last restore test.</p>
+<p>RAID, snapshots on the same disks, and a replica that copies deletions straight away are
+not backups.</p>
+</section>
+
+<section id="restic">
+<h2>restic</h2>
+<p>Encrypted and deduplicated on the client. The storage side only ever sees ciphertext.</p>
+<pre>apt install -y restic
+install -m 600 /dev/null /root/.restic-pass
+openssl rand -base64 32 &gt; /root/.restic-pass</pre>
+<p>Copy that password into your password manager now. Without it the backups are noise, and
+the only other copy is on the machine you expect to lose.</p>
+<pre data-file="/root/.restic-env">
+<i># chmod 600; load with: set -a; . /root/.restic-env; set +a</i>
+RESTIC_REPOSITORY=sftp:<var>backup@vault.example.net</var>:/srv/restic/<var>host1</var>
+RESTIC_PASSWORD_FILE=/root/.restic-pass</pre>
+<pre>restic init
+
+restic backup /etc /home /root /srv /var/backups /var/lib/<var>myapp</var> \
+    --one-file-system --exclude-caches --tag nightly
+
+restic snapshots
+restic diff <var>snapshot-a</var> <var>snapshot-b</var></pre>
+<pre><i># retention: prune old snapshots, keep a spread</i>
+restic forget --keep-daily 7 --keep-weekly 4 --keep-monthly 12 --prune</pre>
+<pre class="v">restic check                           <i># repository structure</i>
+restic check --read-data-subset=5%     <i># and really read back a sample of the data</i></pre>
+<p>Run the backup from a <a href="06-systemd.html#timers">systemd timer</a>, and alert on a
+missed run from somewhere else. A backup job that stopped in March sends no errors.</p>
+</section>
+
+<section id="appendonly">
+<h2>append-only</h2>
+<p>If the server holds credentials that can delete its backups, ransomware on the server
+deletes the backups first. Give the server the right to add and nothing more.</p>
+<pre><i># on the backup host: restic's REST server, clients may add but not remove</i>
+htpasswd -B -c /srv/restic/.htpasswd <var>host1</var>      <i># one user per server</i>
+rest-server --path /srv/restic --append-only --private-repos --tls \
+    --tls-cert <var>cert.pem</var> --tls-key <var>key.pem</var></pre>
+<p>Then point the server at it. The <code>sftp:</code> repository above does not count:
+over sftp the server's key can delete every file, so take that key off the backup host.
+With <code>--private-repos</code> each user reaches only the path that carries its name.</p>
+<pre data-file="/root/.restic-env (on the server)">
+RESTIC_REPOSITORY=rest:https://<var>host1:password</var>@<var>vault.example.net:8000/host1/</var>
+RESTIC_PASSWORD_FILE=/root/.restic-pass</pre>
+<pre data-file="~backup/.ssh/authorized_keys (borg alternative, on the backup host)">
+<i># one line</i>
+command="borg serve --append-only --restrict-to-path /srv/borg/<var>host1</var>",restrict
+  ssh-ed25519 <var>AAAA… root@host1</var></pre>
+<p>Pruning then runs on the backup host, with credentials the servers never see. Object
+storage with a lock or retention policy gives the same guarantee. Stronger again: the backup
+host pulls, and the servers hold no backup credentials at all.</p>
+<pre class="v"><i># from the server: make a throwaway snapshot, then try to delete it</i>
+restic backup /etc/hostname --tag append-only-test
+restic snapshots --tag append-only-test
+restic forget <var>snapshot-id</var>               <i># must say: 403 Forbidden</i>
+restic snapshots --tag append-only-test      <i># and the snapshot is still listed</i></pre>
+</section>
+
+<section id="databases">
+<h2>databases</h2>
+<p>Copying the data directory of a running database gives you a file that may not open. Dump
+it, or snapshot the filesystem underneath it.</p>
+<pre><i># a dump holds everything in the database: keep it where only root can read</i>
+install -d -m 700 /var/backups/db
+
+<i># PostgreSQL</i>
+sudo -u postgres pg_dump -Fc <var>dbname</var> &gt; /var/backups/db/<var>dbname</var>.dump
+sudo -u postgres pg_dumpall --globals-only &gt; /var/backups/db/pg-globals.sql
+
+<i># MongoDB: consistent point in time on a replica set</i>
+mongodump --config <var>/root/.mongodump.yaml</var> --oplog --gzip \
+    --archive=/var/backups/db/mongo.gz
+
+<i># MySQL, MariaDB</i>
+mysqldump --single-transaction --routines --all-databases | gzip &gt; /var/backups/db/mysql.sql.gz
+</pre>
+<pre class="v"><i># the dump is readable end to end</i>
+pg_restore --list /var/backups/db/<var>dbname</var>.dump | tail -3
+gzip -t /var/backups/db/mysql.sql.gz</pre>
+<p>Put the password in the tool's own config file (<code>~/.pgpass</code>,
+<code>~/.my.cnf</code>, the mongodump YAML), mode 600. A password in the URI on the command
+line is visible to every user in <code>ps</code>.</p>
+</section>
+
+<section id="rebuild">
+<h2>rebuild kit</h2>
+<p>What you need to turn empty hardware back into this server. Collect it into a directory
+that the backup includes.</p>
+<pre>install -d -m 700 /root/rebuild &amp;&amp; cd /root/rebuild
+lsblk -o NAME,SIZE,TYPE,FSTYPE,UUID,MOUNTPOINTS &gt; lsblk.txt
+sgdisk --backup=<var>sda</var>.gpt /dev/<var>sda</var>
+mdadm --detail --scan &gt; mdadm.txt
+vgcfgbackup -f lvm-%s.txt
+apt-mark showmanual &gt; packages.txt          <i># RHEL: dnf repoquery --userinstalled</i>
+ip addr &gt; ip.txt; ip route &gt;&gt; ip.txt
+systemctl list-unit-files --state=enabled &gt; enabled-units.txt</pre>
+<p>LUKS header backups belong with it, encrypted, and never on the disk they describe: see
+<a href="05-disks.html#luks">LUKS</a>.</p>
+</section>
+
+<section id="drill">
+<h2>restore drill</h2>
+<p>Monthly, on a calendar, with a stopwatch. The time it takes is your real recovery time.</p>
+<pre><i># one file, compared with the live one</i>
+restic restore latest --target /tmp/restore --include /etc/ssh/sshd_config
+diff /tmp/restore/etc/ssh/sshd_config /etc/ssh/sshd_config &amp;&amp; echo restore-ok
+
+<i># browse any snapshot as a directory</i>
+install -d /mnt/restic &amp;&amp; restic mount /mnt/restic
+
+<i># a database: restore the dump, load it into a scratch database and count rows</i>
+restic restore latest --target /tmp/restore \
+    --include /var/backups/db/<var>dbname</var>.dump
+sudo -u postgres createdb <var>restore_test</var>
+sudo -u postgres pg_restore -d <var>restore_test</var> \
+    &lt; /tmp/restore/var/backups/db/<var>dbname</var>.dump
+</pre>
+<p>Once a quarter do the full version: a blank machine, the rebuild kit, the backups, and
+someone who did not set it up.</p>
+</section>
+
+<section id="rescue">
+<h2>rescue and chroot</h2>
+<p>The server will not boot, or you are locked out. Boot a rescue image over BMC virtual media
+or the provider's rescue mode, then work on the installed system from outside.</p>
+<pre><i># 1. assemble the storage stack, bottom up</i>
+mdadm --assemble --scan
+cryptsetup open /dev/<var>md1</var> <var>root</var>
+vgchange -ay
+lsblk -f
+
+<i># 2. mount it</i>
+mount /dev/mapper/<var>root</var> /mnt
+mount /dev/<var>md0</var> /mnt/boot
+mount /dev/<var>sda1</var> /mnt/boot/efi                <i># UEFI systems</i>
+for d in dev proc sys run; do mount --rbind /$d /mnt/$d; done
+
+<i># 3. step inside</i>
+chroot /mnt /bin/bash</pre>
+<pre><i># typical repairs, inside the chroot</i>
+passwd <var>neo</var>                                 <i># forgotten password</i>
+nano /etc/fstab                            <i># the mount that hangs the boot</i>
+nano /etc/ssh/sshd_config.d/10-hardening.conf
+systemctl disable nftables                 <i># the firewall that locked you out</i>
+update-initramfs -u -k all
+grub-install /dev/<var>sda</var> &amp;&amp; update-grub</pre>
+<pre>exit
+umount -R /mnt
+systemctl reboot</pre>
+<p>Notice what this means: anyone with console access and a boot image can do the same.
+<a href="05-disks.html#luks">Disk encryption</a> and a locked-down
+<a href="0c-hardware.html#bmc">BMC</a> are what stand in the way.</p>
+</section>
+
+<section id="snapshot">
+<h2>before a risky change</h2>
+<pre><i># configuration: a dated copy takes two seconds</i>
+cp -a /etc /root/etc.$(date +%F)
+
+<i># a whole volume: LVM snapshot, removed again when the change is proven</i>
+lvcreate -s -n <var>root_pre</var> -L <var>10G</var> <var>vg0</var>/<var>root</var>
+
+<i># one file, with the original kept beside it</i>
+cp -a <var>file</var> <var>file</var>.$(date +%F).bak</pre>
+</section>
+
+</div>
+</div>
+</main>
+<footer class="foot">
+<a href="0a-secrets.html" rel="prev">0x0a secrets</a>
+<a href="index.html">index</a>
+<a href="0c-hardware.html" rel="next">0x0c hardware</a>
+</footer>
+</body>
+</html>

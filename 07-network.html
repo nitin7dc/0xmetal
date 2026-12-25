@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self';
+  img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>0x07 network | 0xmetal</title>
+<meta name="description" content="Interfaces, network changes that roll back by themselves, a
+  WireGuard management plane, DNS and packet capture.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+<a href="index.html">0xmetal</a>
+<span>0x07 network</span>
+</header>
+<main>
+<h1><span>0x07</span> network</h1>
+<p class="lede">See what the box is connected to and talking to, change addresses without
+cutting your own line, and move management off the public internet.</p>
+
+<div class="cols">
+<nav class="toc" aria-label="on this page">
+<a href="#look">look</a>
+<a href="#talking">who is talking</a>
+<a href="#change">change safely</a>
+<a href="#wireguard">WireGuard</a>
+<a href="#dns">DNS</a>
+<a href="#reach">reachability</a>
+<a href="#capture">packet capture</a>
+<a href="#ipv6">IPv6</a>
+</nav>
+<div class="doc">
+
+<section id="look">
+<h2>look</h2>
+<pre>ip -br link                         <i># interfaces and state</i>
+ip -br addr
+ip route; ip -6 route
+ip neigh                            <i># ARP and neighbour table</i>
+
+ethtool <var>eno1</var> | grep -E 'Speed|Duplex|Link detected'
+ip -s link show <var>eno1</var>              <i># errors and drops</i>
+ethtool -S <var>eno1</var> | grep -iE 'err|drop|crc' | grep -v ': 0$'
+cat /proc/net/bonding/<var>bond0</var>       <i># bond members and which one is active</i></pre>
+<p>A link at 100 Mb/s or half duplex on a gigabit port, or CRC errors that keep climbing,
+means a bad cable, transceiver or switch port.</p>
+</section>
+
+<section id="talking">
+<h2>who is talking</h2>
+<pre><i># listening sockets with their process: your real attack surface</i>
+ss -tulpn
+
+<i># live connections with their process</i>
+ss -tnp state established
+
+<i># remote addresses by connection count</i>
+ss -tnH state established | awk '{print $4}' | sed 's/:[0-9]*$//' | sort | uniq -c | sort -rn
+
+<i># bandwidth by process, by peer</i>
+nethogs <var>eno1</var>
+iftop -ni <var>eno1</var>
+
+<i># connection tracking table: full means new connections are dropped</i>
+sysctl net.netfilter.nf_conntrack_count net.netfilter.nf_conntrack_max</pre>
+</section>
+
+<section id="change">
+<h2>change safely <b class="t lock">lockout</b></h2>
+<p>A wrong address or gateway on a remote machine ends the session that could fix it. Use a
+tool that reverts by itself, or arm your own timer first.</p>
+<h3>netplan (Ubuntu)</h3>
+<pre data-file="/etc/netplan/01-static.yaml">network:
+  version: 2
+  ethernets:
+    <var>eno1</var>:
+      addresses:
+        - <var>203.0.113.20/24</var>
+        - "<var>2001:db8::20/64</var>"
+      routes:
+        - to: default
+          via: <var>203.0.113.1</var>
+      nameservers:
+        addresses: [<var>9.9.9.9</var>, <var>149.112.112.112</var>]</pre>
+<pre>chmod 600 /etc/netplan/*.yaml
+<i># applies, then reverts after 120 seconds unless you press Enter</i>
+netplan try</pre>
+<h3>anything else</h3>
+<pre><i># restore the old config and restart networking in 3 minutes, whatever happens</i>
+cp -a /etc/network/interfaces /root/interfaces.bak
+systemd-run --on-active=180 --timer-property=AccuracySec=1s --unit=net-rollback sh -c \
+    'cp -a /root/interfaces.bak /etc/network/interfaces &amp;&amp; systemctl restart networking'
+
+<i># make the change, restart networking, reconnect from a new terminal, then disarm</i>
+systemctl stop net-rollback.timer</pre>
+<p>The example is Debian's ifupdown. For NetworkManager or systemd-networkd, back up and
+restore their own files and restart their own unit in the same way.</p>
+<pre class="v">ip -br addr; ip route
+ping -c 3 <var>203.0.113.1</var>              <i># the gateway</i>
+ping -c 3 9.9.9.9</pre>
+</section>
+
+<section id="wireguard">
+<h2>WireGuard</h2>
+<p>A private management network. ssh, dashboards and databases listen for it alone, and the
+public interface shows one silent UDP port: WireGuard does not answer packets that lack a
+valid key, so a scanner sees nothing.</p>
+<h3>keys</h3>
+<pre>apt install -y wireguard
+umask 077
+wg genkey | tee /etc/wireguard/server.key | wg pubkey &gt; /etc/wireguard/server.pub
+wg genpsk &gt; /etc/wireguard/<var>laptop</var>.psk</pre>
+<pre class="w">umask 077
+wg genkey | tee laptop.key | wg pubkey &gt; laptop.pub</pre>
+<h3>server</h3>
+<pre data-file="/etc/wireguard/wg0.conf">[Interface]
+Address = 10.44.0.1/24
+ListenPort = 51820
+PrivateKey = <var>contents of server.key</var>
+
+[Peer]
+<i># laptop</i>
+PublicKey = <var>contents of laptop.pub</var>
+PresharedKey = <var>contents of laptop.psk</var>
+AllowedIPs = 10.44.0.2/32</pre>
+<pre>chmod 600 /etc/wireguard/wg0.conf
+systemctl enable --now wg-quick@wg0</pre>
+<h3>client</h3>
+<pre class="w" data-file="/etc/wireguard/wg0.conf">[Interface]
+Address = 10.44.0.2/32
+PrivateKey = <var>contents of laptop.key</var>
+
+[Peer]
+PublicKey = <var>contents of server.pub</var>
+PresharedKey = <var>contents of laptop.psk</var>
+Endpoint = <var>203.0.113.20</var>:51820
+AllowedIPs = 10.44.0.0/24
+PersistentKeepalive = 25</pre>
+<h3>move ssh behind it <b class="t lock">lockout</b></h3>
+<p>Do this in the firewall, not with sshd's <code>ListenAddress</code>: sshd fails to start at
+boot if the tunnel address is not up yet. Once ssh depends on the tunnel, the BMC console is
+your only other way in, so test it first.</p>
+<pre data-file="/etc/nftables.conf (chain input)">        udp dport 51820 accept
+        iifname "wg0" tcp dport 22 accept
+        <i># and delete the rule that accepted port 22 from the internet</i></pre>
+<pre class="v">
+wg show                             <i># "latest handshake" is recent for each peer</i></pre>
+<pre class="w v">ssh <var>neo</var>@10.44.0.1 true &amp;&amp; echo tunnel-ok
+nc -zv -w 3 <var>203.0.113.20</var> 22         <i># public address: times out</i></pre>
+<p>Remove a person by deleting their <code>[Peer]</code> block, then
+<code>wg syncconf wg0 &lt;(wg-quick strip wg0)</code> to apply without dropping other
+peers.</p>
+</section>
+
+<section id="dns">
+<h2>DNS</h2>
+<pre>resolvectl status                   <i># which resolvers, per interface</i>
+resolvectl query <var>example.net</var>
+dig +short <var>example.net</var> A @9.9.9.9
+dig +trace <var>example.net</var>             <i># walk from the root: where does it break</i>
+dig -x <var>203.0.113.20</var> +short         <i># reverse</i></pre>
+<h3>encrypted and validated lookups <b class="t lock">lockout</b></h3>
+<p>Ubuntu runs systemd-resolved already. Debian does not: write the file below first, then
+<code>apt install systemd-resolved</code>. The package takes over
+<code>/etc/resolv.conf</code> the moment it installs, and with no servers configured the box
+cannot resolve anything, package mirrors included.</p>
+<pre data-file="/etc/systemd/resolved.conf.d/10-dot.conf">[Resolve]
+DNS=9.9.9.9#dns.quad9.net 149.112.112.112#dns.quad9.net
+DNSOverTLS=yes
+DNSSEC=allow-downgrade
+LLMNR=no
+MulticastDNS=no</pre>
+<pre>systemctl restart systemd-resolved</pre>
+<pre class="v">resolvectl status | grep -E 'DNSOverTLS|DNSSEC|Current DNS'
+resolvectl query <var>example.net</var></pre>
+</section>
+
+<section id="reach">
+<h2>reachability</h2>
+<pre>ping -c 3 <var>host</var>
+mtr -rwzc 20 <var>host</var>                  <i># loss and latency per hop</i>
+traceroute -T -p 443 <var>host</var>           <i># over TCP, when ICMP is filtered</i>
+nc -zv -w 3 <var>host</var> <var>443</var>               <i># is the port open from here</i>
+curl -sv -o /dev/null https://<var>host</var>/ 2&gt;&amp;1 | grep -E '^[*&lt;] '</pre>
+<p>"Connection refused" means the host answered and nothing listens there. A timeout means a
+firewall dropped it or the route is broken.</p>
+</section>
+
+<section id="capture">
+<h2>packet capture</h2>
+<p>Capture files hold everything that was not encrypted, including passwords and tokens.
+Capture narrowly, keep the file private, delete it when done.</p>
+<pre><i># watch live, no name lookups</i>
+tcpdump -ni <var>eno1</var> 'tcp port <var>443</var> and host <var>198.51.100.7</var>'
+
+<i># only connection attempts (SYN without ACK)</i>
+tcpdump -ni <var>eno1</var> 'tcp[tcpflags] &amp; (tcp-syn|tcp-ack) == tcp-syn'
+
+<i># to a file, bounded: headers only, stop after 100000 packets</i>
+umask 077
+tcpdump -ni <var>eno1</var> -s 96 -c 100000 -w /root/<var>cap</var>.pcap '<var>port 53</var>'</pre>
+</section>
+
+<section id="ipv6">
+<h2>IPv6</h2>
+<p>If the interface has an IPv6 address, the server is on the IPv6 internet whether you think
+about it or not. Many firewalls are tight on IPv4 and wide open on IPv6. The
+<a href="03-firewall.html#ruleset">inet ruleset</a> covers both; prove it with a scan from
+outside.</p>
+<pre>ip -6 addr show scope global
+ss -tulpn | grep -E '\[::\]|:::'    <i># listening on every IPv6 address</i></pre>
+<pre class="w v">nmap -6 -Pn -p- --min-rate 1000 <var>2001:db8::20</var></pre>
+</section>
+
+</div>
+</div>
+</main>
+<footer class="foot">
+<a href="06-systemd.html" rel="prev">0x06 systemd</a>
+<a href="index.html">index</a>
+<a href="08-audit.html" rel="next">0x08 audit</a>
+</footer>
+</body>
+</html>

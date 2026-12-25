@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self';
+  img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>0x03 firewall | 0xmetal</title>
+<meta name="description" content="A default-deny nftables ruleset for Linux servers, applied
+  with an automatic rollback so a mistake cannot lock you out.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+<a href="index.html">0xmetal</a>
+<span>0x03 firewall</span>
+</header>
+<main>
+<h1><span>0x03</span> firewall</h1>
+<p class="lede">Drop everything inbound, then allow what you can name. One ruleset covers IPv4
+and IPv6, and it goes live with a timer that undoes it if you lose the connection.</p>
+
+<div class="cols">
+<nav class="toc" aria-label="on this page">
+<a href="#ruleset">the ruleset</a>
+<a href="#apply">apply with rollback</a>
+<a href="#public-ssh">ssh open to the world</a>
+<a href="#live">live changes</a>
+<a href="#drops">what is being dropped</a>
+<a href="#egress">egress</a>
+<a href="#outside">test from outside</a>
+<a href="#ufw">ufw instead</a>
+</nav>
+<div class="doc">
+
+<section id="ruleset">
+<h2>the ruleset</h2>
+<p>The first three lines replace this table and leave every other table alone, so fail2ban
+and Docker keep their own rules across a reload. A packet has to pass every chain on a hook
+and one drop is final, so nothing another table accepts can get around this one.</p>
+<pre data-file="/etc/nftables.conf">#!/usr/sbin/nft -f
+
+table inet filter
+delete table inet filter
+
+table inet filter {
+    set mgmt4 {
+        type ipv4_addr
+        flags interval
+        elements = { <var>203.0.113.0/24</var> }
+    }
+
+    set blocklist4 {
+        type ipv4_addr
+        flags interval
+    }
+
+    chain input {
+        type filter hook input priority filter; policy drop;
+
+        ip saddr @blocklist4 drop
+        ct state established,related accept
+        ct state invalid drop
+        iif "lo" accept
+
+        <i># ICMP that keeps the network working; ping is rate-limited</i>
+        icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
+        icmp type echo-request limit rate 5/second accept
+        meta l4proto ipv6-icmp accept
+        <i># IPv6 address from DHCPv6: its replies do not count as established. Uncomment.</i>
+        <i># ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept</i>
+
+        <i># ssh from the management networks only</i>
+        tcp dport 22 ip saddr @mgmt4 accept
+
+        <i># public services: one line each, and a reason for each</i>
+        <i># tcp dport { 80, 443 } accept</i>
+
+        limit rate 6/minute log prefix "nft-drop " level info
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+    }
+
+    chain output {
+        type filter hook output priority filter; policy accept;
+    }
+}</pre>
+<p>If this host routes for containers or VMs, do not load the <code>forward</code> chain as
+written: read <a href="0f-containers.html#firewall">containers and the firewall</a> first.</p>
+</section>
+
+<section id="apply">
+<h2>apply with rollback <b class="t lock">lockout</b></h2>
+<p>Arm a timer that restores the old state, load the new rules, then prove you can still get
+in from a new terminal. Only then disarm the timer. If you are locked out, wait two
+minutes. <code>AccuracySec</code> matters: without it systemd may fire the timer up to a
+minute late.</p>
+<pre><i># 1. syntax check: prints nothing when the file is valid</i>
+nft -c -f /etc/nftables.conf
+
+<i># 2. save the way back, and arm it</i>
+{ echo "table inet filter"; echo "delete table inet filter"
+  nft list table inet filter 2&gt;/dev/null; } &gt; /root/nft.rollback
+systemd-run --on-active=120 --timer-property=AccuracySec=1s --unit=nft-rollback \
+    /usr/sbin/nft -f /root/nft.rollback
+
+<i># 3. go live</i>
+nft -f /etc/nftables.conf</pre>
+<pre class="w v">
+<i># NEW terminal. If this fails, do nothing: the old rules return by themselves.</i>
+ssh <var>neo</var>@<var>host</var> true &amp;&amp; echo still-in</pre>
+<pre><i># 4. disarm, and load the rules at every boot</i>
+systemctl stop nft-rollback.timer
+systemctl enable nftables
+
+<i># RHEL family: the unit loads a different file, and firewalld has to go</i>
+echo 'include "/etc/nftables.conf"' &gt;&gt; /etc/sysconfig/nftables.conf
+systemctl disable --now firewalld</pre>
+<pre class="v">nft list ruleset
+systemctl is-enabled nftables
+systemctl list-timers nft-rollback.timer   <i># no timer left</i></pre>
+</section>
+
+<section id="public-ssh">
+<h2>ssh open to the world</h2>
+<p>If you cannot pin ssh to management networks, limit how fast any one address may open
+connections. Add the set to the table and replace the <code>mgmt4</code> rule. This throttles
+IPv4; IPv6 sources fall through to the plain accept.</p>
+<pre data-file="/etc/nftables.conf (inside table inet filter)">    set ssh_new {
+        type ipv4_addr
+        size 65535
+        flags dynamic
+        timeout 1m
+    }
+
+    <i># in chain input, replacing the mgmt4 rule</i>
+        tcp dport 22 ct state new add @ssh_new { ip saddr limit rate over 6/minute } drop
+        tcp dport 22 accept</pre>
+<p>Better: put ssh behind <a href="07-network.html#wireguard">WireGuard</a> and expose no
+management port at all.</p>
+</section>
+
+<section id="live">
+<h2>live changes</h2>
+<p>Changes made with <code>nft</code> on the command line vanish on reload or reboot. For
+anything you mean to keep, edit the file and <a href="#apply">apply it</a>.</p>
+<pre><i># block an address right now</i>
+nft add element inet filter blocklist4 { <var>198.51.100.7</var> }
+nft list set inet filter blocklist4
+
+<i># open a port in front of the log rule; remove a rule by its handle</i>
+nft insert rule inet filter input tcp dport <var>8443</var> accept
+nft -a list chain inet filter input
+nft delete rule inet filter input handle <var>23</var></pre>
+</section>
+
+<section id="drops">
+<h2>what is being dropped</h2>
+<pre>journalctl -k -f | grep nft-drop
+
+<i># per-rule packet counts: add the word "counter" before a rule's verdict, then</i>
+nft list chain inet filter input</pre>
+</section>
+
+<section id="egress">
+<h2>egress <b class="t lock">lockout</b></h2>
+<p>A server that can only reach what it needs cannot easily fetch a second-stage payload or
+ship your data out. Replace the <code>output</code> chain, then list every destination the
+box really talks to: package mirrors, NTP, DNS, your log and backup hosts.</p>
+<pre data-file="/etc/nftables.conf (replaces chain output)">    chain output {
+        type filter hook output priority filter; policy drop;
+
+        ct state established,related accept
+        oif "lo" accept
+        meta l4proto { icmp, ipv6-icmp } accept
+
+        udp dport { 53, 123 } accept
+        tcp dport { 53, 80, 443 } accept
+        <i># ip daddr <var>203.0.113.40</var> tcp dport <var>6514</var> accept      # log host</i>
+
+        limit rate 6/minute log prefix "nft-egress-drop " level info
+    }</pre>
+<pre class="v">apt update                                <i># mirrors still reachable</i>
+chronyc sources                           <i># time still syncing</i>
+journalctl -k --since -10m | grep nft-egress-drop</pre>
+</section>
+
+<section id="outside">
+<h2>test from outside</h2>
+<p>The ruleset on the box is a claim. A scan from another network is the proof. Scan only
+hosts you own.</p>
+<pre class="w v"><i># every TCP port, then the common UDP ones; expect only what you opened</i>
+nmap -Pn -p- --min-rate 1000 <var>host</var>
+sudo nmap -Pn -sU --top-ports 50 <var>host</var>
+nmap -6 -Pn -p- --min-rate 1000 <var>host-ipv6</var></pre>
+</section>
+
+<section id="ufw">
+<h2>ufw instead <b class="t lock">lockout</b></h2>
+<p>Fine for one simple box. Use it or the hand-written ruleset above, never both.</p>
+<pre>ufw default deny incoming
+ufw default allow outgoing
+ufw allow from <var>203.0.113.0/24</var> to any port 22 proto tcp
+ufw logging low
+ufw enable</pre>
+<pre class="v">ufw status verbose</pre>
+</section>
+
+</div>
+</div>
+</main>
+<footer class="foot">
+<a href="02-access.html" rel="prev">0x02 access</a>
+<a href="index.html">index</a>
+<a href="04-kernel.html" rel="next">0x04 kernel</a>
+</footer>
+</body>
+</html>

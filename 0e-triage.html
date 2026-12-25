@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self';
+  img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>0x0e triage | 0xmetal</title>
+<meta name="description" content="Fast diagnosis on a Linux server: load, CPU, memory, disk I/O,
+  a service that will not start, and why the machine rebooted.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+<a href="index.html">0xmetal</a>
+<span>0x0e triage</span>
+</header>
+<main>
+<h1><span>0x0e</span> triage</h1>
+<p class="lede">Something is slow or down and you have just logged in. Find which resource is
+exhausted before you restart anything: a restart destroys the evidence.</p>
+
+<div class="cols">
+<nav class="toc" aria-label="on this page">
+<a href="#sixty">first 60 seconds</a>
+<a href="#cpu">CPU</a>
+<a href="#memory">memory</a>
+<a href="#io">disk I/O</a>
+<a href="#process">one process</a>
+<a href="#service">a dead service</a>
+<a href="#limits">limits</a>
+<a href="#reboot">why it rebooted</a>
+</nav>
+<div class="doc">
+
+<section id="sixty">
+<h2>first 60 seconds</h2>
+<pre>uptime                              <i># load averages: rising or falling</i>
+dmesg -T | tail -20                 <i># OOM kills, disk errors, hardware faults</i>
+vmstat 1 5                          <i># r: run queue, si/so: swapping, wa: waiting on disk</i>
+mpstat -P ALL 1 3                   <i># one core pinned, or all of them</i>
+pidstat 1 3                         <i># which processes</i>
+iostat -xz 1 3                      <i># which disks: await, %util</i>
+free -h                             <i># "available" is the number that matters</i>
+sar -n DEV 1 3                      <i># network throughput per interface</i>
+df -h; df -i                        <i># full disks, exhausted inodes</i>
+systemctl --failed</pre>
+<p>Load average counts processes that are running or waiting for CPU or disk. Compare it with
+the core count from <code>nproc</code>: a load of 8 is idle on 64 cores and trouble on 4. High
+load with idle CPUs means everything is waiting on storage.</p>
+<pre><i># pressure: share of time tasks were stalled for want of each resource</i>
+grep . /proc/pressure/cpu /proc/pressure/memory /proc/pressure/io</pre>
+</section>
+
+<section id="cpu">
+<h2>CPU</h2>
+<pre>ps -eo pid,user,%cpu,%mem,etime,cmd --sort=-%cpu | head -15
+top -H -p <var>PID</var>                      <i># threads of one process</i>
+pidstat -u -t -p <var>PID</var> 1
+
+<i># where the time goes, system-wide, by function</i>
+perf top
+
+<i># high %sys or %irq instead of %usr: the kernel, not your code</i>
+mpstat 1 3
+cat /proc/interrupts | sort -k2 -nr | head</pre>
+<p>A process you do not recognise taking every core is more often a cryptominer than a bug.
+Look before you kill it: <a href="0d-incident.html#processes">suspicious processes</a>.</p>
+</section>
+
+<section id="memory">
+<h2>memory</h2>
+<pre>free -h
+ps -eo pid,user,rss,vsz,cmd --sort=-rss | head -15
+vmstat 1 5                          <i># si/so above zero: swapping, and slow</i>
+slabtop -o | head -15               <i># kernel memory</i>
+
+<i># did the kernel kill something for lack of memory</i>
+journalctl -k | grep -iE 'out of memory|oom-kill|killed process'
+
+<i># a service's own limit and how close it is</i>
+systemctl show <var>unit</var> -p MemoryCurrent -p MemoryMax
+systemctl status <var>unit</var> | grep -E 'Memory|Tasks'</pre>
+<p>Linux uses free memory as disk cache, so "free" near zero is normal. Trouble is "available"
+near zero, swap in use and growing, or OOM kills in the log.</p>
+</section>
+
+<section id="io">
+<h2>disk I/O</h2>
+<pre>iostat -xz 1 5                      <i># r_await/w_await in ms, %util, aqu-sz queue</i>
+iotop -oPa                          <i># processes doing I/O, accumulated</i>
+pidstat -d 1 5
+
+<i># a slow disk is often a dying disk</i>
+dmesg -T | grep -iE 'i/o error|ata[0-9]+|nvme|reset|timeout' | tail
+smartctl -H /dev/<var>sda</var>
+cat /proc/mdstat                    <i># a rebuilding array is a slow array</i></pre>
+<pre><i># measure the device itself: 4k random reads for 30 s, on a scratch file</i>
+fio --name=t --filename=/var/tmp/fio.test --size=1G --rw=randread --bs=4k \
+    --direct=1 --ioengine=libaio --iodepth=32 --runtime=30 --time_based
+rm /var/tmp/fio.test</pre>
+</section>
+
+<section id="process">
+<h2>one process</h2>
+<pre>ps -o pid,ppid,user,lstart,etime,stat,cmd -p <var>PID</var>
+pstree -aps <var>PID</var>                    <i># its parents and children</i>
+ls -l /proc/<var>PID</var>/exe /proc/<var>PID</var>/cwd
+cat /proc/<var>PID</var>/status | grep -E 'State|Threads|VmRSS|ctxt'
+ls /proc/<var>PID</var>/fd | wc -l            <i># open files</i>
+lsof -nP -p <var>PID</var> | tail -30
+ss -antup | grep "pid=<var>PID</var>,"
+
+<i># what is it doing right now: summary of system calls, then live</i>
+strace -c -f -p <var>PID</var>                <i># Ctrl-C after ten seconds</i>
+strace -f -tt -e trace=network,file -s 128 -p <var>PID</var></pre>
+<p>strace slows the process a great deal and prints its data, secrets included. Keep it brief
+on production and do not paste the output anywhere. With
+<a href="04-kernel.html#sysctl">ptrace_scope</a> set to 2 only root can attach.</p>
+<h3>stuck or runaway</h3>
+<pre>kill <var>PID</var>                            <i># TERM: ask it to exit cleanly</i>
+kill -KILL <var>PID</var>                      <i># cannot be caught; no cleanup happens</i>
+<i># or just get it out of the way</i>
+renice +10 -p <var>PID</var>
+ionice -c3 -p <var>PID</var>
+</pre>
+</section>
+
+<section id="service">
+<h2>a dead service</h2>
+<pre>systemctl status <var>unit</var>
+journalctl -u <var>unit</var> -b -n 100 --no-pager
+journalctl -u <var>unit</var> -p err --since "<var>-1h</var>"
+systemctl cat <var>unit</var>
+systemd-analyze verify /etc/systemd/system/<var>unit</var>.service
+
+<i># run exactly what the unit runs, as its user, and watch it fail</i>
+systemctl show <var>unit</var> -p ExecStart -p User -p WorkingDirectory
+sudo -u <var>myapp</var> <var>/opt/myapp/bin/myapp --config /etc/myapp/config.toml</var></pre>
+<p>The exit status in <code>systemctl status</code> usually names the cause:</p>
+<ul>
+<li><code>203/EXEC</code>: the binary is missing, not executable, or on a
+<code>noexec</code> mount.</li>
+<li><code>217/USER</code>: the user in the unit does not exist.</li>
+<li><code>226/NAMESPACE</code>: a path in the sandbox settings does not exist.</li>
+<li><code>200/CHDIR</code>: the working directory is missing or unreadable.</li>
+<li><code>status=1</code> or <code>2</code>: the program's own error. Read its log
+lines.</li>
+<li><code>signal=KILL</code>: something killed it. Check for OOM first.</li>
+<li><code>status=31/SYS</code>: the system call filter stopped it.</li>
+<li>"Start request repeated too quickly": it crashes on start. After fixing the cause, run
+<code>systemctl reset-failed <var>unit</var></code>.</li>
+</ul>
+<pre><i># is it listening where you think, and does it answer</i>
+ss -tlnp | grep <var>8080</var>
+curl -sS -o /dev/null -w '%{http_code} %{time_total}s\n' http://127.0.0.1:<var>8080</var>/</pre>
+</section>
+
+<section id="limits">
+<h2>limits</h2>
+<p>"Too many open files", "cannot fork" and "no space left" on a disk with space are limits,
+not load.</p>
+<pre>cat /proc/<var>PID</var>/limits               <i># what applies to the running process</i>
+ls /proc/<var>PID</var>/fd | wc -l
+cat /proc/sys/fs/file-nr            <i># system-wide: open, unused, maximum</i>
+ps -eLf | wc -l; sysctl kernel.pid_max kernel.threads-max
+df -i                               <i># inodes</i>
+sysctl fs.inotify.max_user_watches
+ss -s                               <i># sockets; many in "timewait" or "orphan"</i></pre>
+<p>Raise a service's limit in its unit (<code>LimitNOFILE=</code>, <code>TasksMax=</code>),
+not system-wide. Then ask why it needed that many.</p>
+</section>
+
+<section id="reboot">
+<h2>why it rebooted</h2>
+<pre>last -x reboot shutdown | head       <i># a reboot with no shutdown before it was a crash</i>
+journalctl --list-boots
+journalctl -b -1 -n 80 --no-pager    <i># the last words of the previous boot</i>
+journalctl -b -1 -k -p warning --no-pager | tail -40
+
+<i># the hardware's own account: power loss, watchdog, thermal trip, ECC</i>
+ipmitool sel elist | tail -20
+ipmitool chassis status | grep -i 'last power event'
+
+<i># someone or something asked for it</i>
+journalctl -b -1 -u systemd-logind --no-pager | tail
+tail /var/log/unattended-upgrades/unattended-upgrades.log</pre>
+<pre><i># capture the next kernel crash, so there is something to read</i>
+apt install -y kdump-tools
+kdump-config show</pre>
+<p>A previous boot whose log simply stops, with nothing in the kernel log and a power event in
+the BMC log, is a power or hardware fault: go to
+<a href="0c-hardware.html#health">hardware health</a>.</p>
+</section>
+
+</div>
+</div>
+</main>
+<footer class="foot">
+<a href="0d-incident.html" rel="prev">0x0d incident</a>
+<a href="index.html">index</a>
+<a href="0f-containers.html" rel="next">0x0f containers</a>
+</footer>
+</body>
+</html>

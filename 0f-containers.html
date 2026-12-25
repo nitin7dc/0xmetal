@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self';
+  img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>0x0f containers | 0xmetal</title>
+<meta name="description" content="Docker on bare metal: the root-equivalent socket, published
+  ports that bypass the firewall, daemon hardening, run flags and image hygiene.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+<a href="index.html">0xmetal</a>
+<span>0x0f containers</span>
+</header>
+<main>
+<h1><span>0x0f</span> containers</h1>
+<p class="lede">A container is a process with a restricted view, not a virtual machine. On
+bare metal there is no hypervisor underneath: an escape lands on the host itself.</p>
+
+<div class="cols">
+<nav class="toc" aria-label="on this page">
+<a href="#socket">the socket is root</a>
+<a href="#firewall">the firewall bypass</a>
+<a href="#daemon">daemon hardening</a>
+<a href="#run">run flags</a>
+<a href="#never">never</a>
+<a href="#audit">audit what runs</a>
+<a href="#images">images</a>
+<a href="#rootless">rootless</a>
+<a href="#housekeeping">housekeeping</a>
+</nav>
+<div class="doc">
+
+<section id="socket">
+<h2>the socket is root</h2>
+<p>Anyone who can talk to the Docker socket can start a container with the host's disk
+mounted and become root on the host. Membership of the <code>docker</code> group is root
+without a password and without a sudo log line.</p>
+<pre>ls -l /var/run/docker.sock          <i># srw-rw---- root docker</i>
+getent group docker                 <i># each name here is a root user</i>
+
+<i># the daemon must not listen on the network</i>
+ss -tlnp | grep -E ':(2375|2376)\b' <i># prints nothing</i>
+systemctl cat docker | grep -- '-H'</pre>
+<p>Keep people out of the group and have them use <code>sudo docker</code>, which is logged.
+Never mount the socket into a container: that container then owns the host.</p>
+</section>
+
+<section id="firewall">
+<h2>the firewall bypass</h2>
+<p>A published port (<code>-p 8080:80</code>) is reachable from the internet even when your
+<code>input</code> chain drops everything. Docker forwards the traffic to the container
+before the input chain sees it, and ufw reports the port as closed while it is open.</p>
+<h3>publish on loopback</h3>
+<p>The simple, reliable fix: bind to localhost and let a reverse proxy on the host expose what
+should be public.</p>
+<pre>docker run -d -p 127.0.0.1:<var>8080</var>:<var>80</var> <var>image</var></pre>
+<pre data-file="compose.yaml">services:
+  <var>app</var>:
+    ports:
+      - "127.0.0.1:<var>8080</var>:<var>80</var>"</pre>
+<h3>filter what Docker forwards</h3>
+<p>Docker consults the <code>DOCKER-USER</code> chain before its own rules and leaves it
+alone. Drop new connections arriving on the public interface unless they come from a network
+you name.</p>
+<pre>iptables -I DOCKER-USER -i <var>eno1</var> -m conntrack --ctstate NEW \
+    ! -s <var>203.0.113.0/24</var> -j DROP</pre>
+<p>That rule lives in memory only: load it at boot from a unit ordered after
+<code>docker.service</code>.</p>
+<h3>keep your ruleset from breaking Docker</h3>
+<p>Docker keeps its rules in its own tables. A ruleset file that starts with
+<code>flush ruleset</code> deletes them and every container loses its network until Docker
+restarts. The <a href="03-firewall.html#ruleset">ruleset in 0x03</a> replaces only its own
+table for this reason. On a Docker host also change its <code>forward</code> chain policy to
+<code>accept</code>, or container traffic stops, and filter forwarding in
+<code>DOCKER-USER</code> instead.</p>
+<pre class="w v"><i># from another network: only the ports you meant to publish</i>
+nmap -Pn -p- --min-rate 1000 <var>host</var></pre>
+</section>
+
+<section id="daemon">
+<h2>daemon hardening <b class="t down">outage</b></h2>
+<pre data-file="/etc/docker/daemon.json">{
+  "icc": false,
+  "ip": "127.0.0.1",
+  "no-new-privileges": true,
+  "userland-proxy": false,
+  "live-restore": true,
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "10m", "max-file": "3" }
+}</pre>
+<ul>
+<li><code>icc</code>: containers on the default bridge cannot talk to each other.</li>
+<li><code>ip</code>: a port published without an address binds to loopback, not to every
+interface.</li>
+<li><code>no-new-privileges</code>: SUID binaries inside containers gain nothing.</li>
+<li><code>live-restore</code>: containers keep running while the daemon restarts or
+upgrades.</li>
+<li><code>log-opts</code>: container logs rotate and cannot fill the disk.</li>
+</ul>
+<pre>
+python3 -m json.tool /etc/docker/daemon.json &gt;/dev/null &amp;&amp; systemctl restart docker</pre>
+<pre class="v">docker info --format '{{json .SecurityOptions}}'
+docker info | grep -E 'Live Restore|Logging Driver'</pre>
+<p>Stronger: <code>"userns-remap": "default"</code> maps root in a container to an
+unprivileged user on the host, so an escape lands with no privileges. It changes where images
+and volumes are stored, so turn it on before the host has data, not after.</p>
+</section>
+
+<section id="run">
+<h2>run flags</h2>
+<p>Start from nothing and add back what the application proves it needs.</p>
+<pre>docker run -d --name <var>myapp</var> \
+    --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+    --cap-drop ALL \
+    --security-opt no-new-privileges \
+    --user <var>10001:10001</var> \
+    --pids-limit 256 --memory <var>512m</var> --cpus <var>1.5</var> \
+    --restart unless-stopped \
+    -p 127.0.0.1:<var>8080</var>:<var>8080</var> \
+    <var>registry.example.net/myapp</var>@sha256:<var>digest</var></pre>
+<pre data-file="compose.yaml">services:
+  <var>myapp</var>:
+    image: <var>registry.example.net/myapp</var>@sha256:<var>digest</var>
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "<var>10001:10001</var>"
+    pids_limit: 256
+    mem_limit: <var>512m</var>
+    restart: unless-stopped
+    ports: ["127.0.0.1:<var>8080</var>:<var>8080</var>"]</pre>
+<p>A tag such as <code>:latest</code> can point at different code tomorrow. A digest
+cannot. To bind a port below 1024 add <code>--cap-add NET_BIND_SERVICE</code> and nothing
+else.</p>
+</section>
+
+<section id="never">
+<h2>never</h2>
+<ul>
+<li><code>--privileged</code>: every capability and every device. The container is root on
+the host.</li>
+<li><code>-v /var/run/docker.sock:…</code>: the same, by another route.</li>
+<li><code>-v /:/host</code>, or mounting <code>/etc</code>, <code>/root</code> or
+<code>/proc</code> from the host.</li>
+<li><code>--pid host</code>, <code>--network host</code>, <code>--ipc host</code>: removes the
+isolation you came for.</li>
+<li><code>--cap-add SYS_ADMIN</code>, <code>SYS_PTRACE</code>, <code>SYS_MODULE</code>,
+<code>NET_ADMIN</code> without a written reason.</li>
+<li>Secrets in <code>-e</code>, in the image, or in the Dockerfile. Mount them as read-only
+files.</li>
+</ul>
+</section>
+
+<section id="audit">
+<h2>audit what runs</h2>
+<pre>docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Ports}}\t{{.Status}}'
+
+<i># the dangerous settings, one line per container</i>
+docker ps -q | xargs docker inspect --format \
+'{{.Name}} privileged={{.HostConfig.Privileged}} user="{{.Config.User}}" {{.HostConfig.CapAdd}}'
+docker ps -q | xargs docker inspect --format \
+'{{.Name}} net={{.HostConfig.NetworkMode}} pid={{.HostConfig.PidMode}} ipc={{.HostConfig.IpcMode}}'
+
+<i># what each one can see of the host</i>
+docker ps -q | xargs docker inspect --format \
+'{{.Name}}{{range .Mounts}} {{.Source}}:{{.Destination}}:{{.RW}}{{end}}'
+
+<i># ports open to every interface</i>
+docker ps --format '{{.Names}} {{.Ports}}' | grep -E '0\.0\.0\.0|\[::\]'</pre>
+<p>An empty <code>user</code> means the process runs as root inside the container. Fix those
+first, then anything privileged, then anything mounting host paths read-write.</p>
+</section>
+
+<section id="images">
+<h2>images</h2>
+<pre><i># known vulnerabilities in an image, before it runs</i>
+trivy image --severity HIGH,CRITICAL <var>image</var>
+
+<i># what each build step added: secrets stay visible here for ever</i>
+docker history --no-trunc <var>image</var>
+
+<i># who it runs as, and what it starts</i>
+docker inspect --format '{{.Config.User}} {{.Config.Entrypoint}} {{.Config.Cmd}}' <var>image</var>
+</pre>
+<ul>
+<li>Small base images (distroless, Alpine, scratch): fewer packages, fewer holes, no shell
+for an attacker to use.</li>
+<li>A <code>USER</code> line with a numeric non-zero ID in every Dockerfile.</li>
+<li>Build-time secrets through <code>--mount=type=secret</code>, never <code>ARG</code> or
+<code>COPY</code>.</li>
+<li>Pull from registries you chose, by digest. Rebuild on a schedule so base-image fixes
+reach you.</li>
+</ul>
+</section>
+
+<section id="rootless">
+<h2>rootless</h2>
+<p>Podman runs containers without a daemon and without root: there is no socket to steal, and
+a container escape lands as an ordinary user. It needs unprivileged user namespaces, so it
+conflicts with the strict option in <a href="04-kernel.html#sysctl">0x04</a>. Pick one.</p>
+<pre>apt install -y podman
+loginctl enable-linger <var>myapp</var>      <i># its containers keep running after logout</i></pre>
+<pre><i># logged in as that ordinary user, not as root and not through sudo</i>
+podman run -d --name <var>web</var> -p 127.0.0.1:8080:80 <var>image</var>
+podman ps</pre>
+</section>
+
+<section id="housekeeping">
+<h2>housekeeping</h2>
+<pre>docker stats --no-stream
+docker logs --since 10m -f <var>name</var>
+docker exec -it <var>name</var> sh
+docker system df                    <i># what is using the disk</i></pre>
+<h3>prune <b class="t wipe">destroys data</b></h3>
+<pre><i># stopped containers, unused networks, dangling images</i>
+docker system prune
+
+<i># also every unused image and every unused volume: check volumes first</i>
+docker volume ls
+docker system prune -a --volumes</pre>
+</section>
+
+</div>
+</div>
+</main>
+<footer class="foot">
+<a href="0e-triage.html" rel="prev">0x0e triage</a>
+<a href="index.html">index</a>
+<span></span>
+</footer>
+</body>
+</html>

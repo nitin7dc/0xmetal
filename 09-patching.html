@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self';
+  img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>0x09 patching | 0xmetal</title>
+<meta name="description" content="Automatic security updates, restarts after patching, CVE
+  lookup, repository trust, rollback and reboot checks.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+<a href="index.html">0xmetal</a>
+<span>0x09 patching</span>
+</header>
+<main>
+<h1><span>0x09</span> patching</h1>
+<p class="lede">Most break-ins use a flaw that already had a fix. Security updates install
+themselves, you decide when to restart, and nothing unsigned gets in.</p>
+
+<div class="cols">
+<nav class="toc" aria-label="on this page">
+<a href="#auto">automatic updates</a>
+<a href="#restart">what needs a restart</a>
+<a href="#cve">is this CVE fixed here</a>
+<a href="#trust">repository trust</a>
+<a href="#scripts">install scripts</a>
+<a href="#hold">hold and roll back</a>
+<a href="#reboot">before a reboot</a>
+</nav>
+<div class="doc">
+
+<section id="auto">
+<h2>automatic updates</h2>
+<h3>Debian, Ubuntu</h3>
+<pre>apt install -y unattended-upgrades apt-listchanges</pre>
+<pre data-file="/etc/apt/apt.conf.d/20auto-upgrades">APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";</pre>
+<pre data-file="/etc/apt/apt.conf.d/52unattended-upgrades-local">
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
+Unattended-Upgrade::Automatic-Reboot "false";
+Unattended-Upgrade::Mail "<var>alerts@example.net</var>";
+Unattended-Upgrade::MailReport "on-change";</pre>
+<pre class="v">
+unattended-upgrade --dry-run --debug 2&gt;&amp;1 | grep -E 'Allowed origins|Packages that will'
+systemctl list-timers 'apt-daily*'
+tail -20 /var/log/unattended-upgrades/unattended-upgrades.log</pre>
+<h3>RHEL family</h3>
+<pre>dnf install -y dnf-automatic</pre>
+<pre data-file="/etc/dnf/automatic.conf ([commands] section)">upgrade_type = security
+apply_updates = yes</pre>
+<pre>systemctl enable --now dnf-automatic.timer</pre>
+<pre class="v">systemctl list-timers dnf-automatic.timer
+dnf updateinfo list security</pre>
+<p>Automatic reboots are off on purpose. Decide per host: a stateless web node can reboot
+itself at 04:00, a database should wait for a person.</p>
+</section>
+
+<section id="restart">
+<h2>what needs a restart</h2>
+<p>An upgraded library protects nothing until the processes using the old copy restart. A new
+kernel protects nothing until you boot it.</p>
+<pre><i># Debian, Ubuntu</i>
+needrestart -r l                    <i># list services and kernel status, change nothing</i>
+needrestart -r a                    <i># restart the services it finds</i>
+cat /var/run/reboot-required.pkgs 2&gt;/dev/null
+
+<i># RHEL family</i>
+dnf needs-restarting -s             <i># services</i>
+dnf needs-restarting -r             <i># is a reboot required</i></pre>
+<pre class="v"><i># the running kernel is the newest one installed</i>
+uname -r
+ls -t /boot/vmlinuz-* | head -1</pre>
+</section>
+
+<section id="cve">
+<h2>is this CVE fixed here</h2>
+<pre><i># Debian: what the changelog of the installed package says</i>
+apt changelog <var>openssl</var> | grep -n <var>CVE-2024-0000</var>
+apt-cache policy <var>openssl</var>           <i># installed and candidate versions</i>
+
+<i># Ubuntu</i>
+pro fix <var>CVE-2024-0000</var> --dry-run
+pro security-status
+
+<i># RHEL family</i>
+dnf updateinfo info --cve <var>CVE-2024-0000</var>
+dnf upgrade --cve <var>CVE-2024-0000</var></pre>
+<p>Distributions backport fixes without changing the upstream version number. A scanner that
+compares version strings will call a patched package vulnerable; the distribution's security
+tracker is the authority.</p>
+</section>
+
+<section id="trust">
+<h2>repository trust</h2>
+<p>A repository can replace any package on the system with anything, as root. Add few, and
+tie each one to its own key with <code>signed-by</code> so that key cannot sign packages for
+any other repository.</p>
+<pre>install -d -m 755 /etc/apt/keyrings
+curl -fsSL <var>https://repo.example.net/key.asc</var> -o /etc/apt/keyrings/<var>example</var>.asc
+
+<i># compare this fingerprint with one published somewhere else by the vendor</i>
+gpg --show-keys --with-fingerprint /etc/apt/keyrings/<var>example</var>.asc</pre>
+<pre data-file="/etc/apt/sources.list.d/example.sources">Types: deb
+URIs: <var>https://repo.example.net/apt</var>
+Suites: <var>stable</var>
+Components: <var>main</var>
+Signed-By: /etc/apt/keyrings/<var>example</var>.asc</pre>
+<pre class="v">apt update                          <i># no NO_PUBKEY, no "not signed"</i>
+apt-cache policy                    <i># every source the system will install from</i>
+<i># prints nothing</i>
+grep -rEi 'trusted[=:] *yes|allow-?unauthenticated|allowinsecure' /etc/apt/</pre>
+<p>Never use <code>apt-key</code>, <code>trusted=yes</code> or <code>gpgcheck=0</code>.</p>
+</section>
+
+<section id="scripts">
+<h2>install scripts</h2>
+<p><code>curl … | bash</code> runs whatever the server chose to send you, as you, with no
+record. The server can even tell that it is being piped to a shell and send something
+different from what you saw in a browser. Download, verify, read, then run.</p>
+<pre>curl -fsSLO <var>https://example.net/install.sh</var>
+curl -fsSLO <var>https://example.net/install.sh.sha256</var>
+sha256sum -c install.sh.sha256
+less install.sh
+bash install.sh</pre>
+<p>A checksum fetched from the same server only catches a corrupt download. A signature made
+with a key you obtained earlier is what catches a compromised server: see
+<a href="0a-secrets.html#verify">verify a download</a>.</p>
+</section>
+
+<section id="hold">
+<h2>hold and roll back</h2>
+<pre><i># keep a package at its current version until you say otherwise</i>
+apt-mark hold <var>package</var>
+apt-mark showhold
+apt-mark unhold <var>package</var>
+
+<i># go back to an older version that the repository still offers</i>
+apt-cache policy <var>package</var>
+apt install <var>package</var>=<var>1.2.3-1</var>
+less /var/log/apt/history.log
+
+<i># RHEL family</i>
+dnf history
+dnf history undo <var>42</var>
+dnf install -y python3-dnf-plugin-versionlock
+dnf versionlock add <var>package</var></pre>
+<p>A held package receives no security fixes. Write down why it is held and when the hold
+ends.</p>
+</section>
+
+<section id="reboot">
+<h2>before a reboot <b class="t down">outage</b></h2>
+<p>A reboot is when every latent mistake shows up at once: the fstab typo, the service that
+was started by hand and never enabled, the firewall file that no longer parses.</p>
+<pre>findmnt --verify                           <i># fstab</i>
+sshd -t                                    <i># ssh config</i>
+nft -c -f /etc/nftables.conf               <i># firewall</i>
+systemctl --failed                         <i># already broken units</i>
+systemctl is-enabled ssh nftables <var>myapp</var>     <i># they come back by themselves</i>
+cat /proc/mdstat                           <i># never reboot a rebuilding array</i>
+df -h /boot                                <i># room for the new kernel</i></pre>
+<pre><i># with a warning to logged-in users; cancel with shutdown -c</i>
+shutdown -r +5 "<var>kernel update</var>"</pre>
+<pre class="v">uname -r
+systemctl --failed
+ss -tulpn
+journalctl -p err -b --no-pager | tail -20</pre>
+<p>Keep the BMC console open during the reboot. If the server does not come back in the usual
+time, you want to be watching the screen, not guessing.</p>
+</section>
+
+</div>
+</div>
+</main>
+<footer class="foot">
+<a href="08-audit.html" rel="prev">0x08 audit</a>
+<a href="index.html">index</a>
+<a href="0a-secrets.html" rel="next">0x0a secrets</a>
+</footer>
+</body>
+</html>

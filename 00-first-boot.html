@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self';
+  img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>0x00 first boot | 0xmetal</title>
+<meta name="description" content="What to check and change in the first minutes on a new bare
+  metal Linux server.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+<a href="index.html">0xmetal</a>
+<span>0x00 first boot</span>
+</header>
+<main>
+<h1><span>0x00</span> first boot</h1>
+<p class="lede">A new server is someone else's install until you have looked at it. Inventory
+first, then patch, then make it yours.</p>
+
+<div class="cols">
+<nav class="toc" aria-label="on this page">
+<a href="#inventory">inventory</a>
+<a href="#leftovers">provider leftovers</a>
+<a href="#update">update</a>
+<a href="#time">name and time</a>
+<a href="#admin">admin user</a>
+<a href="#surface">attack surface</a>
+<a href="#baseline">baseline tools</a>
+</nav>
+<div class="doc">
+
+<section id="inventory">
+<h2>inventory</h2>
+<p>Read-only. Save the output somewhere off the box: it is your "known good" for later.</p>
+<pre>hostnamectl
+cat /etc/os-release
+uname -r
+lscpu | head -20
+free -h
+lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS,MODEL,SERIAL
+ip -br addr
+ip route
+
+<i># everything that accepts connections, and the process behind it</i>
+ss -tulpn
+
+<i># everything that is running and everything that starts at boot</i>
+systemctl list-units --type=service --state=running
+systemctl list-unit-files --state=enabled</pre>
+</section>
+
+<section id="leftovers">
+<h2>provider leftovers</h2>
+<p>Hosting images arrive with other people's keys, users, agents and scheduled jobs. Find
+them before you trust the machine. For anything that matters, reinstall from your own image
+instead.</p>
+<pre><i># keys that can already log in</i>
+find / -xdev -name 'authorized_keys*' -exec ls -l {} \; -exec cat {} \;
+
+<i># accounts: UID 0 must be root alone, then real logins</i>
+awk -F: '$3 == 0 {print "uid0:", $1}' /etc/passwd
+awk -F: '$7 !~ /(nologin|false)$/ {print $1, $7}' /etc/passwd
+
+<i># who has sudo</i>
+grep -rv '^\s*#' /etc/sudoers /etc/sudoers.d/ | grep -v ':\s*$'
+getent group sudo wheel
+
+<i># scheduled work you did not schedule</i>
+ls -la /etc/cron.d /etc/cron.daily /etc/cron.hourly /var/spool/cron 2&gt;/dev/null
+systemctl list-timers --all
+
+<i># who has been here (Debian 13 has no last: read the journal)</i>
+last -a | head -20
+journalctl -u ssh | grep Accepted | tail -20</pre>
+</section>
+
+<section id="update">
+<h2>update <b class="t down">reboot</b></h2>
+<pre><i># Debian, Ubuntu</i>
+apt update &amp;&amp; apt full-upgrade -y
+[ -f /var/run/reboot-required ] &amp;&amp; cat /var/run/reboot-required.pkgs
+
+<i># RHEL family</i>
+dnf upgrade --refresh -y
+dnf needs-restarting -r</pre>
+<pre>systemctl reboot</pre>
+<pre class="v"><i># running kernel matches the newest installed one; nothing left to upgrade</i>
+uname -r
+apt list --upgradable</pre>
+</section>
+
+<section id="time">
+<h2>name and time</h2>
+<p>Servers run in UTC. Wrong clocks break TLS, break log correlation during an incident, and
+break anything signed or time-boxed.</p>
+<pre>hostnamectl set-hostname <var>host1.example.net</var>
+timedatectl set-timezone UTC
+apt install -y chrony
+systemctl enable --now chrony</pre>
+<pre class="v">timedatectl
+chronyc tracking            <i># "System time" offset should be milliseconds or less</i>
+chronyc sources -v</pre>
+</section>
+
+<section id="admin">
+<h2>admin user</h2>
+<p>One named account per human. Nobody shares a login and nobody works as root over ssh.</p>
+<pre>
+<i># RHEL: useradd -m -s /bin/bash neo; passwd neo. The admin group there is wheel.</i>
+adduser <var>neo</var>
+usermod -aG sudo <var>neo</var>
+
+install -d -m 700 -o <var>neo</var> -g <var>neo</var> /home/<var>neo</var>/.ssh
+install -m 600 -o <var>neo</var> -g <var>neo</var> /dev/null \
+    /home/<var>neo</var>/.ssh/authorized_keys
+
+<i># your public key, not the provider's: the one line that</i>
+<i># cat ~/.ssh/id_ed25519.pub prints on your workstation. ssh-copy-id cannot</i>
+<i># do this on a server that refuses passwords: the new account has no login yet.</i>
+echo '<var>ssh-ed25519 AAAA… neo@laptop</var>' \
+    &gt;&gt; /home/<var>neo</var>/.ssh/authorized_keys</pre>
+<pre class="w v"><i># new terminal. Both must work before you disable root login.</i>
+ssh <var>neo</var>@<var>host</var> 'id &amp;&amp; sudo -v &amp;&amp; echo sudo-ok'</pre>
+<p>Now remove the keys you found under <a href="#leftovers">provider leftovers</a>, then go to
+<a href="01-ssh.html#sshd">sshd hardening</a>.</p>
+</section>
+
+<section id="surface">
+<h2>attack surface</h2>
+<p>Every listening port and every running daemon is something to patch and defend. If you
+cannot say what it is for, stop it. <code>mask</code> stops another package from starting it
+again.</p>
+<pre><i># common residents that a server does not need</i>
+systemctl disable --now avahi-daemon cups rpcbind ModemManager bluetooth 2&gt;/dev/null
+systemctl mask ctrl-alt-del.target
+
+<i># remove, do not just stop, what you will never use. One at a time: a name</i>
+<i># this release does not know would abort a single combined command.</i>
+for p in telnet rsh-client nis talk; do apt purge -y "$p" 2&gt;/dev/null; done
+apt autoremove --purge -y</pre>
+<pre class="v"><i># every line that is left should be one you can explain</i>
+ss -tulpn</pre>
+</section>
+
+<section id="baseline">
+<h2>baseline tools</h2>
+<pre>apt install -y nftables chrony unattended-upgrades needrestart apt-listchanges \
+    auditd debsums lynis smartmontools tmux</pre>
+<p>Run long or risky work inside tmux so a dropped connection does not kill it halfway.</p>
+<pre>tmux new -s <var>work</var>        <i># detach with Ctrl-b d</i>
+tmux attach -t <var>work</var></pre>
+<pre><i># a first, honest score for the box as it stands</i>
+lynis audit system</pre>
+</section>
+
+</div>
+</div>
+</main>
+<footer class="foot">
+<span></span>
+<a href="index.html">index</a>
+<a href="01-ssh.html" rel="next">0x01 ssh</a>
+</footer>
+</body>
+</html>

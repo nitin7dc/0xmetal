@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self';
+  img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>0x01 ssh | 0xmetal</title>
+<meta name="description" content="SSH keys, sshd hardening, certificates, jump hosts and
+  revocation for bare metal Linux servers.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+<a href="index.html">0xmetal</a>
+<span>0x01 ssh</span>
+</header>
+<main>
+<h1><span>0x01</span> ssh</h1>
+<p class="lede">The front door. Keys only, no root, a short list of who may enter, and modern
+crypto. Keep one session open the whole time you work on this page.</p>
+
+<div class="cols">
+<nav class="toc" aria-label="on this page">
+<a href="#keys">keys</a>
+<a href="#first-contact">first contact</a>
+<a href="#sshd">sshd hardening</a>
+<a href="#crypto">crypto</a>
+<a href="#client">client config</a>
+<a href="#certs">certificates</a>
+<a href="#noise">brute-force noise</a>
+<a href="#who">who is in</a>
+<a href="#revoke">revoke</a>
+</nav>
+<div class="doc">
+
+<section id="keys">
+<h2>keys</h2>
+<h3>software key</h3>
+<p>Ed25519, with a passphrase. <code>-a 100</code> makes the passphrase slow to brute-force
+if the key file leaks.</p>
+<pre class="w">ssh-keygen -t ed25519 -a 100 -C "<var>neo@laptop</var>"</pre>
+
+<h3>hardware key (FIDO2)</h3>
+<p>The private key cannot leave the token and every login needs a touch and a PIN. Malware on
+your laptop cannot copy it. Enrol two tokens and keep one in a safe.</p>
+<pre class="w">
+ssh-keygen -t ed25519-sk -O resident -O verify-required -C "<var>yubikey-1</var>"</pre>
+
+<h3>install the public key</h3>
+<pre class="w"><i># needs a login that already works; on a new server see first boot</i>
+ssh-copy-id -i ~/.ssh/id_ed25519.pub <var>neo</var>@<var>host</var></pre>
+<pre class="v"><i># on the server: one line per key, each one known to you</i>
+ssh-keygen -lf /home/<var>neo</var>/.ssh/authorized_keys
+stat -c '%a %U %n' /home/<var>neo</var>/.ssh /home/<var>neo</var>/.ssh/authorized_keys
+<i># expect 700 and 600, both owned by the user</i></pre>
+</section>
+
+<section id="first-contact">
+<h2>first contact</h2>
+<p>The "authenticity of host" prompt is the only moment ssh can be intercepted without you
+noticing. Read the fingerprint on the console (BMC or KVM), compare it with what your client
+shows, and only then type yes.</p>
+<pre>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</pre>
+<pre class="w"><i># what the network claims the host key is</i>
+ssh-keyscan -t ed25519 <var>host</var> 2&gt;/dev/null | ssh-keygen -lf -</pre>
+</section>
+
+<section id="sshd">
+<h2>sshd hardening</h2>
+<h3>allow-list group first <b class="t lock">lockout</b></h3>
+<p>The config below admits only members of <code>ssh-users</code>. Create the group and add
+yourself before you load it.</p>
+<pre>groupadd ssh-users
+usermod -aG ssh-users <var>neo</var></pre>
+<pre class="v">id <var>neo</var></pre>
+
+<h3>the drop-in <b class="t lock">lockout</b></h3>
+<p>sshd keeps the first value it reads for each setting, and drop-ins load in name order. A
+<code>10-</code> file therefore beats the <code>50-cloud-init.conf</code> that many images ship
+with password logins turned on.</p>
+<pre data-file="/etc/ssh/sshd_config.d/10-hardening.conf">PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+AuthenticationMethods publickey
+AllowGroups ssh-users
+
+MaxAuthTries 3
+MaxSessions 4
+MaxStartups 10:30:60
+LoginGraceTime 20
+ClientAliveInterval 300
+ClientAliveCountMax 2
+
+X11Forwarding no
+AllowAgentForwarding no
+AllowTcpForwarding no
+PermitTunnel no
+PermitUserEnvironment no
+
+LogLevel VERBOSE</pre>
+<p><code>AllowTcpForwarding no</code> also stops this host working as a jump host. On a
+bastion set it to <code>yes</code> and keep everything else. <code>LogLevel VERBOSE</code>
+logs the fingerprint of the key behind every login.</p>
+
+<h3>check, then reload</h3>
+<p>The service is <code>ssh</code> on Debian and Ubuntu, <code>sshd</code> on RHEL. A reload
+keeps existing sessions alive, which is what lets you recover from a mistake.</p>
+<pre>sshd -t &amp;&amp; systemctl reload ssh</pre>
+<pre class="v"><i># what sshd is really running with, after every include</i>
+sshd -T | grep -Ei '^(permitrootlogin|passwordauthentication|kbdinteractive|allowgroups)'</pre>
+<pre class="w v"><i># from a NEW terminal. First must log in, second and third must be refused.</i>
+ssh <var>neo</var>@<var>host</var> true &amp;&amp; echo key-login-ok
+ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password <var>neo</var>@<var>host</var>
+ssh root@<var>host</var></pre>
+
+<h3>changing the port</h3>
+<p>A different port cuts log noise and nothing else. If you change it, open the new port in
+the firewall first. Ubuntu 22.10 and later start sshd from a socket unit, so after editing
+<code>Port</code> run <code>systemctl daemon-reload</code> and
+<code>systemctl restart ssh.socket</code>.</p>
+</section>
+
+<section id="crypto">
+<h2>crypto</h2>
+<p>Modern key exchange and authenticated ciphers only. sshd refuses to start if it does not
+know a name in these lists, so check what your build supports first and delete what it lacks.
+On RHEL leave these out and use <code>update-crypto-policies</code>.</p>
+<pre>ssh -Q kex; ssh -Q cipher; ssh -Q mac</pre>
+<pre data-file="/etc/ssh/sshd_config.d/10-hardening.conf (append)"><i># one line each</i>
+KexAlgorithms sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com
+MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com</pre>
+<pre>sshd -t &amp;&amp; systemctl reload ssh</pre>
+<pre class="w"><i># grades the server's algorithms and flags known-weak ones</i>
+ssh-audit <var>host</var></pre>
+</section>
+
+<section id="client">
+<h2>client config</h2>
+<p>Never forward your agent to a server: root on that server can use your keys for as long as
+you are connected. Use <code>ProxyJump</code>, which keeps the keys on your laptop.</p>
+<pre class="w" data-file="~/.ssh/config">Host *
+    IdentitiesOnly yes
+    ForwardAgent no
+    HashKnownHosts yes
+    StrictHostKeyChecking ask
+    ServerAliveInterval 60
+
+Host <var>bastion</var>
+    HostName <var>203.0.113.10</var>
+    User <var>neo</var>
+
+Host <var>db-*</var>
+    User <var>neo</var>
+    ProxyJump <var>bastion</var></pre>
+<pre class="w"><i># one-off jump, and a copy through the jump</i>
+ssh -J <var>neo</var>@<var>bastion</var> <var>neo</var>@<var>10.0.0.12</var>
+scp -J <var>neo</var>@<var>bastion</var> <var>file</var> <var>neo</var>@<var>10.0.0.12</var>:/tmp/
+</pre>
+</section>
+
+<section id="certs">
+<h2>certificates</h2>
+<p>Past a handful of servers, stop copying public keys around. Servers trust one CA key; you
+sign short-lived certificates for people. Access expires on its own and there is no
+<code>authorized_keys</code> to forget about.</p>
+<pre class="w"><i># once. The CA private key lives offline or on a hardware token.</i>
+ssh-keygen -t ed25519 -f user_ca -C "user-ca"
+
+<i># per person, per day: identity, allowed login name, lifetime, serial</i>
+ssh-keygen -s user_ca -I <var>neo@laptop</var> -n <var>neo</var> -V +8h -z <var>1</var> \
+    id_ed25519.pub
+ssh-keygen -Lf id_ed25519-cert.pub</pre>
+<pre data-file="/etc/ssh/sshd_config.d/10-hardening.conf (append)">
+TrustedUserCAKeys /etc/ssh/user_ca.pub</pre>
+<pre>install -m 644 user_ca.pub /etc/ssh/user_ca.pub
+sshd -t &amp;&amp; systemctl reload ssh</pre>
+</section>
+
+<section id="noise">
+<h2>brute-force noise</h2>
+<p>With passwords off, guessing cannot succeed. fail2ban keeps the logs readable and slows
+scanners down. Better still, take ssh off the public internet: see
+<a href="07-network.html#wireguard">WireGuard</a>.</p>
+<pre>apt install -y fail2ban</pre>
+<pre data-file="/etc/fail2ban/jail.local">[DEFAULT]
+banaction = nftables-multiport
+banaction_allports = nftables-allports
+
+[sshd]
+enabled = true
+backend = systemd
+maxretry = 3
+findtime = 10m
+bantime = 1h
+bantime.increment = true</pre>
+<p>Debian's default ban action calls iptables, which a server running the
+<a href="03-firewall.html#ruleset">nftables ruleset</a> may not even have installed. The
+<code>[DEFAULT]</code> lines put bans in an nftables table of their own.</p>
+<pre>fail2ban-client -t                  <i># config check</i>
+systemctl enable --now fail2ban
+systemctl restart fail2ban</pre>
+<pre class="v">fail2ban-client status sshd
+<i># let someone back in</i>
+fail2ban-client set sshd unbanip <var>198.51.100.7</var></pre>
+</section>
+
+<section id="who">
+<h2>who is in</h2>
+<pre><i># right now</i>
+w
+ss -tnp | grep sshd
+
+<i># recently, and who failed</i>
+last -a | head -20
+lastb -a | head -20
+journalctl -u ssh --since today | grep -E 'Accepted|Failed|Invalid'
+
+<i># every key that can log in to this box, by fingerprint</i>
+for d in /root /home/*; do
+    f="$d/.ssh/authorized_keys"
+    [ -f "$f" ] &amp;&amp; { echo "== $f"; ssh-keygen -lf "$f"; }
+done</pre>
+<p>Every fingerprint in that list should map to a person you can name. With
+<code>LogLevel VERBOSE</code> the same fingerprints appear in the
+<code>Accepted publickey</code> log lines.</p>
+</section>
+
+<section id="revoke">
+<h2>revoke</h2>
+<p>Removing a key does not end sessions that are already open. Kill them too.</p>
+<pre><i># remove the key's line, then cut live sessions</i>
+sed -i '/<var>neo@laptop</var>/d' /home/<var>neo</var>/.ssh/authorized_keys
+who -u
+pkill -KILL -t <var>pts/3</var></pre>
+<p>With certificates there is no line to remove. Add the key to a revocation list:</p>
+<pre>ssh-keygen -k -f /etc/ssh/revoked_keys <var>neo-laptop.pub</var>      <i># create</i>
+ssh-keygen -k -u -f /etc/ssh/revoked_keys <var>neo-phone.pub</var>    <i># add to it</i></pre>
+<pre data-file="/etc/ssh/sshd_config.d/10-hardening.conf (append)">
+RevokedKeys /etc/ssh/revoked_keys</pre>
+<pre class="v">sshd -t &amp;&amp; systemctl reload ssh
+ssh-keygen -Q -f /etc/ssh/revoked_keys <var>neo-laptop.pub</var></pre>
+</section>
+
+</div>
+</div>
+</main>
+<footer class="foot">
+<a href="00-first-boot.html" rel="prev">0x00 first boot</a>
+<a href="index.html">index</a>
+<a href="02-access.html" rel="next">0x02 access</a>
+</footer>
+</body>
+</html>

@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self';
+  img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>0x04 kernel | 0xmetal</title>
+<meta name="description" content="sysctl hardening, kernel module blacklist, boot parameters,
+  GRUB password, core dumps, AppArmor and SELinux.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+<a href="index.html">0xmetal</a>
+<span>0x04 kernel</span>
+</header>
+<main>
+<h1><span>0x04</span> kernel</h1>
+<p class="lede">Shrink what the kernel exposes to the network and to unprivileged processes.
+Most of this page is two files and a reboot.</p>
+
+<div class="cols">
+<nav class="toc" aria-label="on this page">
+<a href="#sysctl">sysctl baseline</a>
+<a href="#modules">module blacklist</a>
+<a href="#boot">boot parameters</a>
+<a href="#cpu">CPU flaws, microcode</a>
+<a href="#grub">GRUB password</a>
+<a href="#core">core dumps</a>
+<a href="#mac">AppArmor, SELinux</a>
+<a href="#state">kernel state</a>
+</nav>
+<div class="doc">
+
+<section id="sysctl">
+<h2>sysctl baseline</h2>
+<pre data-file="/etc/sysctl.d/90-hardening.conf">
+<i># --- network: this is a server, not a router ---</i>
+net.ipv4.ip_forward = 0
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.default.rp_filter = 1
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
+net.ipv4.conf.all.secure_redirects = 0
+net.ipv4.conf.default.secure_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv6.conf.all.accept_source_route = 0
+net.ipv4.conf.all.log_martians = 1
+net.ipv4.icmp_echo_ignore_broadcasts = 1
+net.ipv4.icmp_ignore_bogus_error_responses = 1
+net.ipv4.tcp_syncookies = 1
+net.ipv4.tcp_rfc1337 = 1
+
+<i># --- kernel: hide addresses and logs, close exploit helpers ---</i>
+kernel.kptr_restrict = 2
+kernel.dmesg_restrict = 1
+kernel.perf_event_paranoid = 3
+kernel.unprivileged_bpf_disabled = 1
+net.core.bpf_jit_harden = 2
+kernel.yama.ptrace_scope = 2
+kernel.kexec_load_disabled = 1
+kernel.sysrq = 0
+kernel.randomize_va_space = 2
+dev.tty.ldisc_autoload = 0
+vm.unprivileged_userfaultfd = 0
+vm.mmap_min_addr = 65536
+
+<i># --- filesystem: block link and FIFO tricks in shared directories ---</i>
+fs.protected_hardlinks = 1
+fs.protected_symlinks = 1
+fs.protected_fifos = 2
+fs.protected_regular = 2
+fs.suid_dumpable = 0</pre>
+<pre>sysctl --system</pre>
+<pre class="v">sysctl kernel.kptr_restrict kernel.yama.ptrace_scope net.ipv4.conf.all.rp_filter
+<i># as a normal user: must be refused</i>
+dmesg | head -1</pre>
+<h3>what breaks</h3>
+<ul>
+<li><code>ip_forward = 0</code>: set it to 1 on a WireGuard gateway, VM host or Docker host.
+Docker turns it on when it starts, but the next <code>sysctl --system</code> turns it off
+again under the running containers.</li>
+<li><code>kexec_load_disabled = 1</code>: kdump cannot load its crash kernel, so a kernel
+crash leaves no dump. Leave the line out where you want
+<a href="0e-triage.html#reboot">crash dumps</a>.</li>
+<li><code>rp_filter = 1</code>: drops traffic on hosts with asymmetric routing or several
+uplinks. Use 2 (loose) there.</li>
+<li><code>ptrace_scope = 2</code>: only root can attach a debugger or strace. Use 1 on a
+development box.</li>
+<li><code>sysrq = 0</code>: no magic SysRq on the console. Keep it if you rely on SysRq to
+recover hangs.</li>
+</ul>
+<h3>optional, stricter</h3>
+<pre data-file="/etc/sysctl.d/91-strict.conf">
+<i># no unprivileged user namespaces: removes a large kernel attack surface,</i>
+<i># and breaks rootless containers and some sandboxes</i>
+<i># Debian, Ubuntu:</i>
+kernel.unprivileged_userns_clone = 0
+<i># RHEL family:</i>
+user.max_user_namespaces = 0
+
+<i># ignore IPv6 router advertisements: only on hosts with static IPv6</i>
+net.ipv6.conf.all.accept_ra = 0
+net.ipv6.conf.default.accept_ra = 0</pre>
+</section>
+
+<section id="modules">
+<h2>module blacklist</h2>
+<p>Rarely used network protocols and filesystems are where kernel bugs go unnoticed. A module
+that cannot load cannot be exploited. <code>install … /bin/false</code> blocks loading on
+demand, which a plain <code>blacklist</code> line does not.</p>
+<pre data-file="/etc/modprobe.d/hardening.conf"><i># network protocols nobody here speaks</i>
+install dccp /bin/false
+install sctp /bin/false
+install rds /bin/false
+install tipc /bin/false
+
+<i># filesystems nobody here mounts</i>
+install cramfs /bin/false
+install freevxfs /bin/false
+install hfs /bin/false
+install hfsplus /bin/false
+install jffs2 /bin/false
+install udf /bin/false
+
+<i># physical ports: DMA and plug-in storage</i>
+install firewire-core /bin/false
+install thunderbolt /bin/false
+install usb-storage /bin/false</pre>
+<pre>update-initramfs -u                <i># RHEL: dracut -f</i></pre>
+<pre class="v">modprobe -n -v usb-storage         <i># prints: install /bin/false</i>
+lsmod | grep -E 'dccp|sctp|rds|tipc|usb_storage'    <i># prints nothing</i></pre>
+<p><code>usb-storage</code> also blocks BMC virtual media inside the running system. Booting a
+rescue image from virtual media still works, because the firmware does that.</p>
+<h3>freeze module loading <b class="t down">reboot</b></h3>
+<p>After everything the box needs is loaded, forbid loading anything else. It cannot be turned
+back off without a reboot, and a module you forgot (WireGuard, a filesystem, a firewall
+extension) will fail to load until then.</p>
+<pre>sysctl -w kernel.modules_disabled=1</pre>
+</section>
+
+<section id="boot">
+<h2>boot parameters <b class="t down">reboot</b></h2>
+<p>Memory hardening that has to be on from the first instruction. Expect a few percent of
+performance from <code>init_on_free</code>; measure before using it on a latency-critical
+host.</p>
+<pre data-file="/etc/default/grub (append inside the quotes)">
+GRUB_CMDLINE_LINUX="<var>existing options</var> slab_nomerge init_on_alloc=1 init_on_free=1
+  page_alloc.shuffle=1 randomize_kstack_offset=on vsyscall=none lockdown=integrity"</pre>
+<p>Keep it on one line in the real file. <code>lockdown=integrity</code> stops even root from
+modifying the running kernel: no unsigned modules, no <code>/dev/mem</code> writes, no
+kexec of unsigned images. Out-of-tree modules you have not signed (ZFS, vendor NIC drivers)
+stop loading.</p>
+<pre>update-grub                        <i># RHEL: grub2-mkconfig -o /boot/grub2/grub.cfg</i>
+systemctl reboot</pre>
+<pre class="v">cat /proc/cmdline
+cat /sys/kernel/security/lockdown  <i># [integrity] is selected</i></pre>
+</section>
+
+<section id="cpu">
+<h2>CPU flaws, microcode</h2>
+<pre><i># one line per known CPU vulnerability and how this kernel mitigates it</i>
+grep -r . /sys/devices/system/cpu/vulnerabilities/
+
+<i># Debian: these live in the non-free-firmware component of the apt sources</i>
+apt install -y intel-microcode amd64-microcode
+journalctl -k | grep -i microcode</pre>
+<p>Any line that says <code>Vulnerable</code> needs a newer kernel, newer microcode, or a
+decision you have written down. Hosts that run code from several tenants should also turn off
+SMT with <code>mitigations=auto,nosmt</code>, at the cost of half the logical cores.</p>
+</section>
+
+<section id="grub">
+<h2>GRUB password <b class="t lock">lockout</b></h2>
+<p>Without it, anyone at the console can edit the boot entry, add
+<code>init=/bin/bash</code>, and be root without a password. With it set carelessly, the
+server waits for a password at every boot and never comes back from a remote reboot. The
+<code>--unrestricted</code> flag is what makes normal boots pass while edits stay locked.</p>
+<pre>grub-mkpasswd-pbkdf2              <i># prints grub.pbkdf2.sha512.10000.…</i></pre>
+<pre data-file="/etc/grub.d/40_custom (append)">set superusers="<var>grubadmin</var>"
+password_pbkdf2 <var>grubadmin</var> <var>grub.pbkdf2.sha512.10000.…</var></pre>
+<pre><i># Debian, Ubuntu: let the default entries boot without the password</i>
+sed -i 's/^CLASS="--class gnu-linux/CLASS="--unrestricted --class gnu-linux/' \
+    /etc/grub.d/10_linux
+update-grub</pre>
+<pre class="v">grep -c -- '--unrestricted' /boot/grub/grub.cfg     <i># more than 0</i>
+<i># then reboot once while you are able to reach the console</i></pre>
+<p>A GRUB package upgrade can put the original <code>10_linux</code> back. Run the check again
+after upgrades.</p>
+<p>This stops a casual attacker at the keyboard. Someone who can pull the disks needs
+<a href="05-disks.html#luks">encryption</a> to stop them.</p>
+</section>
+
+<section id="core">
+<h2>core dumps</h2>
+<p>A core file is a copy of a process's memory: keys, tokens and customer data included.</p>
+<pre data-file="/etc/security/limits.d/10-nocore.conf">* hard core 0</pre>
+<pre data-file="/etc/systemd/coredump.conf.d/disable.conf">[Coredump]
+Storage=none
+ProcessSizeMax=0</pre>
+<pre class="v">ulimit -c                          <i># 0, in a new login</i>
+sysctl fs.suid_dumpable            <i># 0</i></pre>
+</section>
+
+<section id="mac">
+<h2>AppArmor, SELinux</h2>
+<p>Mandatory access control limits what a compromised service can touch even when it runs as
+root. When it blocks something, read the denial and fix the policy. Never switch it off.</p>
+<pre><i># AppArmor (Debian, Ubuntu)</i>
+aa-status
+journalctl -k | grep -i 'apparmor="DENIED"'
+aa-enforce /etc/apparmor.d/<var>usr.sbin.nginx</var>
+
+<i># SELinux (RHEL family)</i>
+getenforce                         <i># Enforcing</i>
+sestatus
+ausearch -m AVC -ts recent
+restorecon -Rv <var>/srv/www</var>           <i># the usual fix: wrong file labels</i></pre>
+</section>
+
+<section id="state">
+<h2>kernel state</h2>
+<pre>uname -r
+cat /proc/sys/kernel/tainted       <i># 0 = no out-of-tree or unsigned modules</i>
+lsmod
+modinfo <var>module</var>
+dmesg -T --level=err,warn | tail -30</pre>
+</section>
+
+</div>
+</div>
+</main>
+<footer class="foot">
+<a href="03-firewall.html" rel="prev">0x03 firewall</a>
+<a href="index.html">index</a>
+<a href="05-disks.html" rel="next">0x05 disks</a>
+</footer>
+</body>
+</html>

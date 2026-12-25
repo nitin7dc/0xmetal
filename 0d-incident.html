@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self';
+  img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>0x0d incident | 0xmetal</title>
+<meta name="description" content="Responding to a compromised Linux server: contain, capture
+  volatile state, hunt persistence, preserve evidence, rebuild and rotate.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+<a href="index.html">0xmetal</a>
+<span>0x0d incident</span>
+</header>
+<main>
+<h1><span>0x0d</span> incident</h1>
+<p class="lede">You think a server is compromised. Slow down. Contain it, record what is in
+memory before it is gone, then rebuild. A compromised machine is never cleaned.</p>
+
+<div class="cols">
+<nav class="toc" aria-label="on this page">
+<a href="#first">first five minutes</a>
+<a href="#contain">contain</a>
+<a href="#volatile">capture volatile state</a>
+<a href="#processes">suspicious processes</a>
+<a href="#persistence">persistence</a>
+<a href="#timeline">timeline</a>
+<a href="#evidence">evidence</a>
+<a href="#recover">recover</a>
+</nav>
+<div class="doc">
+
+<section id="first">
+<h2>first five minutes</h2>
+<ul>
+<li>Do not reboot and do not power off. Memory holds the running malware, its network
+connections and often its keys. A reboot erases all of it.</li>
+<li>Do not log in with anything valuable. No agent forwarding, no password you use
+elsewhere: assume every keystroke on the box is recorded.</li>
+<li>Do not tip your hand with a visible clean-up. An attacker who sees it may destroy data or
+use other footholds you have not found.</li>
+<li>Start a written timeline off the box, in UTC: what you saw, what you ran, when.</li>
+<li>Tell the people who need to know, on a channel that does not run through the affected
+systems.</li>
+<li>If the server holds keys that control money, move the funds with a clean device first.
+Forensics can wait an hour; a drained wallet cannot be undone.</li>
+</ul>
+</section>
+
+<section id="contain">
+<h2>contain <b class="t lock">lockout</b> <b class="t down">outage</b></h2>
+<p>Cut the server off from everything except your own address. Best done outside the machine,
+at the switch port, VLAN or provider firewall, because a rootkit can ignore the host's
+rules. From the host, as a second-best:</p>
+<p>This cuts your own session too unless the address is right, and nothing brings the old
+rules back, so open the BMC console first. Use the address your session comes from:
+<code>echo $SSH_CLIENT</code>. If you reach ssh through WireGuard that is the tunnel
+address, and the tunnel's own port has to stay open as well: uncomment the two lines.</p>
+<pre>nft -f - &lt;&lt;'EOF'
+flush ruleset
+table inet quarantine {
+    chain input {
+        type filter hook input priority filter; policy drop;
+        iif "lo" accept
+        ip saddr <var>203.0.113.50</var> tcp dport 22 accept
+        <i># udp dport 51820 accept        # ssh over WireGuard</i>
+    }
+    chain output {
+        type filter hook output priority filter; policy drop;
+        oif "lo" accept
+        ip daddr <var>203.0.113.50</var> tcp sport 22 accept
+        <i># udp sport 51820 accept        # ssh over WireGuard</i>
+    }
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+    }
+}
+EOF</pre>
+<pre class="v">nft list ruleset
+ping -c 1 -W 2 9.9.9.9              <i># fails: nothing leaves</i></pre>
+<p>Then contain the blast radius: disable the credentials this server held, on the systems
+that accept them. Assume the attacker has copies.</p>
+</section>
+
+<section id="volatile">
+<h2>capture volatile state</h2>
+<p>Most short-lived first. Write to memory-backed storage so you do not overwrite deleted
+files on disk, then pull the directory to your workstation and hash it. The tools on a
+compromised box may lie, so treat this as leads, not proof.</p>
+<pre>install -d -m 700 /dev/shm/ir &amp;&amp; cd /dev/shm/ir
+date -u &gt; when.txt; uptime &gt;&gt; when.txt
+w &gt; sessions.txt; last -Fai &gt; last.txt
+journalctl -u ssh -u sshd --since -7d --no-pager &gt; ssh-journal.txt
+ps auxwwf &gt; ps.txt
+ss -antup &gt; sockets.txt
+ip addr &gt; net.txt; ip route &gt;&gt; net.txt; ip neigh &gt;&gt; net.txt
+lsof -nP &gt; lsof.txt 2&gt;/dev/null
+lsmod &gt; lsmod.txt
+mount &gt; mount.txt
+systemctl list-units --all &gt; units.txt
+systemctl list-timers --all &gt; timers.txt
+for p in /proc/[0-9]*; do
+    echo "$p $(readlink $p/exe) | $(tr '\0' ' ' &lt; $p/cmdline)"
+done &gt; proc-exe.txt 2&gt;/dev/null
+sha256sum * &gt; SHA256SUMS
+chown -R <var>neo</var>: /dev/shm/ir          <i># so your own login can fetch it</i></pre>
+<pre class="w">
+scp -r <var>neo</var>@<var>host</var>:/dev/shm/ir ./<var>host</var>-ir-$(date -u +%FT%H%MZ)</pre>
+<h3>memory image</h3>
+<p>A full copy of RAM is the best evidence there is and the first to be lost. AVML is a single
+static binary. The image is as large as the memory, so never write it to
+<code>/dev/shm</code> or <code>/tmp</code>: that copies RAM into RAM until the server
+falls over. Send it to an attached evidence disk, and run AVML from a directory that
+allows execution, which the hardened <code>/tmp</code> and <code>/dev/shm</code> do not.</p>
+<pre>mount /dev/<var>sdX1</var> /mnt
+/root/avml /mnt/memory.lime
+sha256sum /mnt/memory.lime</pre>
+</section>
+
+<section id="processes">
+<h2>suspicious processes</h2>
+<pre><i># running from a file that has been deleted: classic malware behaviour</i>
+ls -l /proc/[0-9]*/exe 2&gt;/dev/null | grep '(deleted)'
+
+<i># running from places programs do not live</i>
+ls -l /proc/[0-9]*/exe 2&gt;/dev/null | grep -E '/tmp/|/dev/shm/|/var/tmp/|/run/user/'
+
+<i># the newest processes, with when each one started</i>
+ps -eo pid,user,lstart,cmd --sort=start_time | tail -40
+
+<i># one process, in detail</i>
+ls -l /proc/<var>PID</var>/exe /proc/<var>PID</var>/cwd
+tr '\0' '\n' &lt; /proc/<var>PID</var>/environ
+ls -l /proc/<var>PID</var>/fd
+ss -antup | grep "pid=<var>PID</var>,"
+
+<i># save the binary before you stop it, even if the file is deleted</i>
+cp /proc/<var>PID</var>/exe /dev/shm/ir/<var>PID</var>.bin
+sha256sum /dev/shm/ir/<var>PID</var>.bin
+</pre>
+<pre><i># freeze it without destroying its memory; kill only after capture</i>
+kill -STOP <var>PID</var></pre>
+</section>
+
+<section id="persistence">
+<h2>persistence</h2>
+<p>How the attacker gets back in after a reboot. Check every one: finding a single backdoor
+tells you nothing about the others.</p>
+<pre><i># keys and accounts</i>
+find / -xdev -name 'authorized_keys*' -ls 2&gt;/dev/null
+awk -F: '$3 == 0' /etc/passwd
+ls -la --time=ctime /etc/passwd /etc/shadow /etc/sudoers /etc/sudoers.d/
+
+<i># scheduled and started things</i>
+ls -la /etc/cron.* /var/spool/cron/ /var/spool/cron/crontabs/ 2&gt;/dev/null
+find /etc/systemd /usr/lib/systemd /run/systemd /home/*/.config/systemd \
+    -type f -ctime -30 -ls 2&gt;/dev/null
+systemctl list-unit-files --state=enabled
+atq
+
+<i># code injected into every process or every login</i>
+cat /etc/ld.so.preload              <i># should not exist</i>
+ls -la /etc/profile.d/ /etc/update-motd.d/ /etc/rc.local 2&gt;/dev/null
+ls -la /root/.bashrc /root/.profile /home/*/.bashrc /home/*/.profile /home/*/.ssh/rc
+
+<i># the login path itself</i>
+debsums -c 2&gt;/dev/null | grep -E 'pam|ssh|sudo|login|bash|coreutils'
+ls -lat --time=ctime /etc/pam.d/ /lib/*/security/ | head -20
+
+<i># privilege left lying around</i>
+find / -xdev -type f -perm -4000 -ctime -30 -ls 2&gt;/dev/null
+getcap -r / 2&gt;/dev/null
+
+<i># kernel level</i>
+cat /proc/sys/kernel/tainted
+lsmod | awk 'NR&gt;1 {print $1}' | xargs -n1 modinfo -F filename 2&gt;&amp;1 |
+    grep -v '^/lib/modules'
+
+<i># package manager hooks, udev rules</i>
+ls -la --time=ctime /etc/apt/apt.conf.d/ /etc/udev/rules.d/</pre>
+</section>
+
+<section id="timeline">
+<h2>timeline</h2>
+<p>Find the first bad event, then read forward. Trust the <a href="08-audit.html#offbox">
+off-box copy</a> of the logs over the local one.</p>
+<pre><i># logins and privilege</i>
+last -Fai | head -50; lastb -Fai | head -50
+journalctl -u ssh --since "<var>-7d</var>" | grep -E 'Accepted|Failed|Invalid'
+ausearch -k rootcmd -ts <var>this-week</var> -i | less
+
+<i># files changed in the window. ctime is hard to forge; mtime is trivial.</i>
+find / -xdev -type f -newerct "<var>2026-01-10 00:00</var>" \
+    ! -newerct "<var>2026-01-12 00:00</var>" \
+    ! -path '/proc/*' ! -path '/var/log/*' -ls 2&gt;/dev/null
+
+<i># signs that someone edited the record</i>
+journalctl --verify
+ls -la /var/log/ | head -30         <i># empty or missing files, odd sizes and dates</i>
+ls -la /root/.bash_history /home/*/.bash_history   <i># symlinks to /dev/null</i></pre>
+</section>
+
+<section id="evidence">
+<h2>evidence</h2>
+<p>If this may go to law enforcement, an insurer or a regulator, the disk image matters more
+than anything you found by hand. Take it from a rescue boot or with the disks in another
+machine, read-only, and record the hash.</p>
+<pre><i># from a rescue system: image, compress and hash in one pass</i>
+dd if=/dev/<var>sda</var> bs=4M conv=noerror,sync status=progress |
+    tee &gt;(sha256sum &gt; /mnt/evidence/<var>sda</var>.sha256) |
+    zstd -T0 &gt; /mnt/evidence/<var>sda</var>.img.zst</pre>
+<p>Write down who handled each copy and when. Keep the original disks untouched and powered
+off, and rebuild on new ones.</p>
+</section>
+
+<section id="recover">
+<h2>recover</h2>
+<ol>
+<li>Find how they got in. If you rebuild without closing that door, you will be doing this
+again next week.</li>
+<li>Rebuild from trusted install media on wiped or new disks. Never restore binaries, only
+data, and only from a backup older than the first bad event.</li>
+<li>Reflash firmware and factory-reset the BMC if the attacker had root: both can carry an
+implant across a reinstall.</li>
+<li>Rotate every secret the server held or could read: ssh host keys, user keys used from it,
+API tokens, database passwords, TLS private keys, backup credentials, signing keys.</li>
+<li>Check every system that trusted this one. The same keys and passwords usually open more
+than one door.</li>
+<li>Harden and patch before it goes back on the network, and watch it closely for a
+month.</li>
+<li>Write the post-mortem: timeline, entry point, what detection missed, what changes.</li>
+</ol>
+<pre><i># new host keys on the rebuilt machine</i>
+rm -f /etc/ssh/ssh_host_*
+ssh-keygen -A
+systemctl restart ssh</pre>
+<pre class="w"><i># forget the old key, then verify the new fingerprint on the console</i>
+ssh-keygen -R <var>host</var></pre>
+</section>
+
+</div>
+</div>
+</main>
+<footer class="foot">
+<a href="0c-hardware.html" rel="prev">0x0c hardware</a>
+<a href="index.html">index</a>
+<a href="0e-triage.html" rel="next">0x0e triage</a>
+</footer>
+</body>
+</html>

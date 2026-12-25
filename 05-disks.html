@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self';
+  img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>0x05 disks | 0xmetal</title>
+<meta name="description" content="SMART health, LUKS encryption with remote unlock, mdadm RAID,
+  LVM, hardened mount options and secure erase.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+<a href="index.html">0xmetal</a>
+<span>0x05 disks</span>
+</header>
+<main>
+<h1><span>0x05</span> disks</h1>
+<p class="lede">Disks fail, get stolen, and get returned to vendors with your data on them.
+Watch their health, encrypt them, mirror them, and wipe them before they leave.</p>
+
+<div class="cols">
+<nav class="toc" aria-label="on this page">
+<a href="#look">look</a>
+<a href="#smart">SMART health</a>
+<a href="#luks">LUKS encryption</a>
+<a href="#unlock">remote unlock</a>
+<a href="#raid">mdadm RAID</a>
+<a href="#lvm">LVM</a>
+<a href="#mounts">mount options</a>
+<a href="#full">disk full</a>
+<a href="#erase">secure erase</a>
+</nav>
+<div class="doc">
+
+<section id="look">
+<h2>look</h2>
+<pre>lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS,MODEL,SERIAL
+blkid
+findmnt
+df -hT
+cat /proc/mdstat
+nvme list</pre>
+<p>Device names such as <code>/dev/sda</code> can change between boots. Before any command
+that writes to a disk, match the serial number from <code>lsblk</code> against the label on
+the drive or the vendor's inventory.</p>
+</section>
+
+<section id="smart">
+<h2>SMART health</h2>
+<pre>smartctl -H -A /dev/<var>sda</var>              <i># verdict and attributes</i>
+smartctl -t long /dev/<var>sda</var>            <i># full surface test, runs in the background</i>
+smartctl -l selftest /dev/<var>sda</var>        <i># results</i>
+nvme smart-log /dev/<var>nvme0</var></pre>
+<p>Replace the disk when any of these is above zero and growing:</p>
+<ul>
+<li>SATA and SAS: <code>Reallocated_Sector_Ct</code>, <code>Current_Pending_Sector</code>,
+<code>Offline_Uncorrectable</code>.</li>
+<li>NVMe: <code>media_errors</code>, <code>critical_warning</code>. Plan the replacement as
+<code>percentage_used</code> nears 100.</li>
+</ul>
+<pre><i># let the daemon watch and warn; the unit is smartd on RHEL</i>
+systemctl enable --now smartmontools</pre>
+</section>
+
+<section id="luks">
+<h2>LUKS encryption</h2>
+<p>Disk encryption protects a disk that is powered off: theft, a failed drive sent back under
+warranty, decommissioning. It does nothing against an attacker on the running system.</p>
+<h3>create <b class="t wipe">destroys data</b></h3>
+<pre>cryptsetup luksFormat --type luks2 --cipher aes-xts-plain64 --key-size 512 \
+    --pbkdf argon2id --iter-time 4000 /dev/<var>sdX2</var>
+cryptsetup open /dev/<var>sdX2</var> <var>data</var>
+mkfs.ext4 /dev/mapper/<var>data</var></pre>
+<pre data-file="/etc/crypttab">
+<var>data</var>  UUID=<var>uuid-of-sdX2-from-blkid</var>  none  luks,nofail</pre>
+<p><code>nofail</code> lets the boot go on without the volume. Without it a headless server
+waits at the passphrase prompt on its console and ssh never starts. After a reboot, open
+the volume over ssh with <code>cryptsetup open</code>, then mount it.</p>
+
+<h3>back up the header</h3>
+<p>The header holds the encrypted master key. If those sectors go bad the data is gone for
+good, passphrase or not. Store the backup off the box. It is exactly as sensitive as the disk
+itself.</p>
+<pre>
+cryptsetup luksHeaderBackup /dev/<var>sdX2</var> \
+    --header-backup-file /root/<var>sdX2</var>.luks-header
+</pre>
+
+<h3>keys</h3>
+<pre>cryptsetup luksDump /dev/<var>sdX2</var>          <i># key slots in use</i>
+cryptsetup luksAddKey /dev/<var>sdX2</var>        <i># add a second passphrase</i>
+cryptsetup luksRemoveKey /dev/<var>sdX2</var>     <i># remove the one you type</i>
+cryptsetup luksKillSlot /dev/<var>sdX2</var> <var>1</var>    <i># remove a slot by number</i></pre>
+<pre class="v">cryptsetup status <var>data</var>
+lsblk -o NAME,TYPE,FSTYPE,MOUNTPOINTS      <i># a "crypt" layer sits under the filesystem</i></pre>
+</section>
+
+<section id="unlock">
+<h2>remote unlock <b class="t lock">lockout</b></h2>
+<p>An encrypted root filesystem waits for a passphrase at boot. On a headless server a small
+ssh server inside the initramfs takes it. Test a full reboot while you can still reach the
+console.</p>
+<pre>apt install -y dropbear-initramfs</pre>
+<pre data-file="/etc/dropbear/initramfs/authorized_keys">
+<var>ssh-ed25519 AAAA… neo@laptop</var></pre>
+<pre data-file="/etc/dropbear/initramfs/dropbear.conf">
+<i># own port, keys only, no forwarding, idle timeout, unlock prompt as the only command</i>
+DROPBEAR_OPTIONS="-p <var>4022</var> -s -j -k -I 120 -c cryptroot-unlock"</pre>
+<pre data-file="/etc/initramfs-tools/initramfs.conf (append)">
+<i># address::gateway:netmask:hostname:interface:off   (or IP=dhcp)</i>
+IP=<var>203.0.113.20::203.0.113.1:255.255.255.0:host1:eno1</var>:off
+</pre>
+<pre>update-initramfs -u</pre>
+<pre class="w"><i># after a reboot. The initramfs has its own host key: pin it separately.</i>
+ssh -p <var>4022</var> root@<var>host</var></pre>
+<p>The initramfs is not encrypted, so someone with physical access can tamper with it. Two
+ways to avoid typing a passphrase at all, with different trade-offs. Keep the ssh unlock
+until a reboot with the console open has proved the new way works.</p>
+<pre><i># bind a key slot to this machine's TPM and Secure Boot state.</i>
+<i># Stops a stolen disk. Does not stop a stolen server.</i>
+<i># The slot is used only if the crypttab line says tpm2-device=auto. The default</i>
+<i># initramfs of Debian and Ubuntu ignores that for the root volume; dracut reads it.</i>
+systemd-cryptenroll --tpm2-device=auto --tpm2-pcrs=7 /dev/<var>sdX2</var>
+
+<i># bind to a key server on your network (clevis + tang).</i>
+<i># The disk opens only while it sits in your rack.</i>
+clevis luks bind -d /dev/<var>sdX2</var> tang '{"url":"http://<var>tang.internal</var>"}'</pre>
+</section>
+
+<section id="raid">
+<h2>mdadm RAID</h2>
+<p>RAID keeps the server up when a disk dies. It is not a backup: a deleted file is deleted on
+every mirror at once.</p>
+<h3>create a mirror <b class="t wipe">destroys data</b></h3>
+<pre>mdadm --create /dev/md0 --level=1 --raid-devices=2 /dev/<var>sda2</var> /dev/<var>sdb2</var>
+mdadm --detail --scan &gt;&gt; /etc/mdadm/mdadm.conf     <i># RHEL: /etc/mdadm.conf</i>
+update-initramfs -u</pre>
+<h3>health</h3>
+<pre>cat /proc/mdstat                    <i># [UU] good, [U_] degraded</i>
+mdadm --detail /dev/md0
+
+<i># scrub: read every block and compare the mirrors</i>
+echo check &gt; /sys/block/md0/md/sync_action
+cat /sys/block/md0/md/mismatch_cnt</pre>
+<h3>replace a failed disk <b class="t wipe">destroys data</b></h3>
+<p>The dangerous step is copying the partition table: the target comes first, the healthy
+source second. Reverse them and you erase the good disk.</p>
+<pre><i># 1. drop the dead member</i>
+mdadm /dev/md0 --fail /dev/<var>sdb2</var> --remove /dev/<var>sdb2</var>
+
+<i># 2. swap the hardware, confirm the new disk's serial with lsblk</i>
+
+<i># 3. copy the layout: -R TARGET SOURCE, then give the target fresh IDs</i>
+sgdisk -R /dev/<var>sdb</var> /dev/<var>sda</var>
+sgdisk -G /dev/<var>sdb</var>
+
+<i># 4. rejoin and watch the rebuild</i>
+mdadm /dev/md0 --add /dev/<var>sdb2</var>
+watch -n 5 cat /proc/mdstat
+
+<i># 5. make the new disk bootable too (BIOS boot shown; on UEFI copy the ESP)</i>
+grub-install /dev/<var>sdb</var></pre>
+<pre data-file="/etc/mdadm/mdadm.conf (append)">
+<i># mail on degraded arrays; needs a working MTA</i>
+MAILADDR <var>alerts@example.net</var></pre>
+</section>
+
+<section id="lvm">
+<h2>LVM</h2>
+<pre>pvs; vgs; lvs
+
+<i># grow a volume and its filesystem in one step</i>
+lvextend -r -L +<var>50G</var> <var>vg0</var>/<var>data</var>
+
+<i># snapshot before a risky change; remove it afterwards, it slows writes</i>
+lvcreate -s -n <var>data_snap</var> -L <var>10G</var> <var>vg0</var>/<var>data</var>
+lvremove <var>vg0</var>/<var>data_snap</var>
+
+<i># roll the volume back to the snapshot (applies on next activation)</i>
+lvconvert --merge <var>vg0</var>/<var>data_snap</var></pre>
+</section>
+
+<section id="mounts">
+<h2>mount options <b class="t lock">lockout</b></h2>
+<p>Directories anyone can write to should not run programs or honour SUID bits. A wrong line
+in <code>fstab</code> drops the server into emergency mode at the next boot, so verify before
+you reboot and mark non-essential mounts <code>nofail</code>.</p>
+<pre data-file="/etc/fstab (add or adjust)">
+tmpfs  /tmp      tmpfs  rw,nosuid,nodev,noexec,size=<var>2G</var>,mode=1777  0 0
+tmpfs  /dev/shm  tmpfs  rw,nosuid,nodev,noexec                    0 0
+UUID=<var>…</var>  /home     ext4   defaults,nosuid,nodev                     0 2
+UUID=<var>…</var>  /srv/<var>data</var> ext4   defaults,nosuid,nodev,nofail              0 2</pre>
+<pre>findmnt --verify                   <i># parse errors, before they cost you a boot</i>
+systemctl daemon-reload
+mount -o remount /dev/shm
+mount -o remount /tmp              <i># if /tmp was not a mount before: reboot instead</i></pre>
+<pre class="v">findmnt -o TARGET,OPTIONS /tmp /dev/shm /home
+cp /bin/true /tmp/t &amp;&amp; /tmp/t; rm -f /tmp/t    <i># Permission denied</i></pre>
+<p>A few package installers run scripts from <code>/tmp</code>. If one fails, allow it for the
+length of the install: <code>mount -o remount,exec /tmp</code>, then remount again.</p>
+</section>
+
+<section id="full">
+<h2>disk full</h2>
+<pre>df -h                              <i># out of space</i>
+df -i                              <i># or out of inodes</i>
+du -xh --max-depth=1 / 2&gt;/dev/null | sort -h | tail -15
+
+<i># deleted files still held open: space returns when the process restarts</i>
+lsof -nP +L1
+
+journalctl --disk-usage
+journalctl --vacuum-size=<var>1G</var>
+apt clean</pre>
+</section>
+
+<section id="erase">
+<h2>secure erase <b class="t wipe">destroys data</b></h2>
+<p>Before a disk leaves your hands: RMA, resale, decommission. Confirm the serial number
+first. Overwriting does not reliably reach every cell of an SSD, so use the drive's own erase
+command there.</p>
+<pre><i># encrypted with LUKS: destroy every key slot. Instant, if no header backup survives.</i>
+cryptsetup erase /dev/<var>sdX2</var>
+
+<i># NVMe: cryptographic erase, or a full block erase</i>
+nvme format /dev/<var>nvme0n1</var> --ses=2
+nvme sanitize /dev/<var>nvme0</var> --sanact=2
+nvme sanitize-log /dev/<var>nvme0</var>
+
+<i># SATA SSD: ATA secure erase (the drive must not be in the "frozen" state)</i>
+hdparm -I /dev/<var>sdX</var> | grep -A8 Security
+hdparm --user-master u --security-set-pass <var>p</var> /dev/<var>sdX</var>
+hdparm --user-master u --security-erase <var>p</var> /dev/<var>sdX</var>
+
+<i># spinning disk: one pass of random data</i>
+shred -v -n 1 /dev/<var>sdX</var></pre>
+<pre class="v"><i># the start of the disk reads back as zeros or noise, and no partitions remain</i>
+hexdump -C -n 512 /dev/<var>sdX</var>
+lsblk /dev/<var>sdX</var></pre>
+<p>If the drive is dead and will not take the command, it is not erased. Destroy it
+physically.</p>
+</section>
+
+</div>
+</div>
+</main>
+<footer class="foot">
+<a href="04-kernel.html" rel="prev">0x04 kernel</a>
+<a href="index.html">index</a>
+<a href="06-systemd.html" rel="next">0x06 systemd</a>
+</footer>
+</body>
+</html>

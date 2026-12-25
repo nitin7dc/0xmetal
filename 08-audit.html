@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self';
+  img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>0x08 audit | 0xmetal</title>
+<meta name="description" content="auditd rules, shipping logs off the box, AIDE file integrity,
+  package verification and login history.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+<a href="index.html">0xmetal</a>
+<span>0x08 audit</span>
+</header>
+<main>
+<h1><span>0x08</span> audit</h1>
+<p class="lede">Hardening fails quietly. These are the records that tell you it failed: who
+ran what as root, which files changed, and a copy of the logs the intruder cannot edit.</p>
+
+<div class="cols">
+<nav class="toc" aria-label="on this page">
+<a href="#auditd">auditd</a>
+<a href="#query">asking the audit log</a>
+<a href="#offbox">off-box logs</a>
+<a href="#aide">file integrity</a>
+<a href="#packages">package verification</a>
+<a href="#logins">login history</a>
+<a href="#changed">what changed</a>
+<a href="#lynis">lynis</a>
+</nav>
+<div class="doc">
+
+<section id="auditd">
+<h2>auditd</h2>
+<p>The kernel records the events; no process can opt out. Each rule carries a key so you can
+search by intent later.</p>
+<pre>apt install -y auditd audispd-plugins</pre>
+<pre data-file="/etc/audit/rules.d/50-hardening.rules"><i># identity and privilege</i>
+-w /etc/passwd -p wa -k identity
+-w /etc/shadow -p wa -k identity
+-w /etc/group -p wa -k identity
+-w /etc/gshadow -p wa -k identity
+-w /etc/sudoers -p wa -k sudoers
+-w /etc/sudoers.d/ -p wa -k sudoers
+-w /etc/pam.d/ -p wa -k pam
+
+<i># ways in, and ways to stay in</i>
+-w /etc/ssh/sshd_config -p wa -k sshd
+-w /etc/ssh/sshd_config.d/ -p wa -k sshd
+-w /root/.ssh/ -p wa -k rootkeys
+-w /etc/nftables.conf -p wa -k firewall
+-w /etc/systemd/system/ -p wa -k persistence
+-w /etc/cron.d/ -p wa -k persistence
+-w /etc/crontab -p wa -k persistence
+-w /var/spool/cron/ -p wa -k persistence
+
+<i># every command run as root by a person who logged in</i>
+-a always,exit -F arch=b64 -S execve -F euid=0 -F auid&gt;=1000 -F auid!=unset -k rootcmd
+-a always,exit -F arch=b32 -S execve -F euid=0 -F auid&gt;=1000 -F auid!=unset -k rootcmd
+
+<i># kernel modules, mounts, clock</i>
+-a always,exit -F arch=b64 -S init_module,finit_module,delete_module -k modules
+-a always,exit -F arch=b32 -S init_module,finit_module,delete_module -k modules
+-a always,exit -F arch=b64 -S mount -F auid&gt;=1000 -F auid!=unset -k mounts
+-a always,exit -F arch=b32 -S mount -F auid&gt;=1000 -F auid!=unset -k mounts
+-a always,exit -F arch=b64 -S adjtimex,settimeofday,clock_settime -k time
+-a always,exit -F arch=b32 -S adjtimex,settimeofday,clock_settime,stime -k time</pre>
+<p>Each system call rule is there twice. A 64-bit kernel still takes 32-bit calls, and a
+rule for <code>b64</code> alone does not see them.</p>
+<pre>augenrules --load</pre>
+<pre class="v">auditctl -l                         <i># the rules the kernel holds</i>
+auditctl -s                         <i># enabled 1, lost 0</i>
+<i># run any sudo command from another terminal, then find it here</i>
+ausearch -k rootcmd -ts recent -i | tail -5</pre>
+<p>A watch on a path whose directory does not exist is rejected. Loading stops
+at the first rule the kernel rejects, and every rule after it is missing
+without further notice. Count the lines of <code>auditctl -l</code> against the file.</p>
+<h3>lock the rules <b class="t down">reboot</b></h3>
+<p>With this flag nobody can change or disable auditing until the next reboot, root
+included. Add it only when the rules are settled.</p>
+<pre data-file="/etc/audit/rules.d/99-finalize.rules">-e 2</pre>
+</section>
+
+<section id="query">
+<h2>asking the audit log</h2>
+<pre>ausearch -k rootcmd -ts today -i              <i># root commands, readable</i>
+ausearch -k identity -ts this-week -i         <i># account file changes</i>
+ausearch -ua <var>1000</var> -ts yesterday -i            <i># everything one user did</i>
+ausearch -f /etc/shadow -i                    <i># everything that touched a file</i>
+ausearch -m USER_LOGIN -sv no -ts today       <i># failed logins</i>
+
+aureport --summary
+aureport -au --summary                        <i># authentication attempts</i>
+aureport -x --summary                         <i># programs run</i>
+aureport -k --summary                         <i># events per rule key</i></pre>
+<p><code>auid</code> is the login identity. It stays the same through <code>sudo</code> and
+<code>su</code>, so it tells you which person was behind a root command.</p>
+</section>
+
+<section id="offbox">
+<h2>off-box logs</h2>
+<p>Root on the server can rewrite every log on the server. A second copy, sent as each event
+happens to a machine the server has no login on, is the record you can trust after a
+break-in.</p>
+<pre>apt install -y rsyslog rsyslog-gnutls</pre>
+<pre data-file="/etc/rsyslog.d/90-forward.conf">
+global(DefaultNetstreamDriverCAFile="/etc/ssl/certs/ca-certificates.crt")
+
+<i># everything, over TLS, with the server's name checked; queue to disk while it is down</i>
+action(type="omfwd" target="<var>logs.example.net</var>" port="6514" protocol="tcp"
+       StreamDriver="gtls" StreamDriverMode="1" StreamDriverAuthMode="x509/name"
+       StreamDriverPermittedPeers="<var>logs.example.net</var>"
+       queue.type="LinkedList" queue.filename="forward" queue.maxDiskSpace="1g"
+       queue.saveOnShutdown="on" action.resumeRetryCount="-1")</pre>
+<pre>rsyslogd -N1                        <i># config check</i>
+systemctl restart rsyslog</pre>
+<pre class="v">logger -t audit-test "hello from $(hostname) $(date -u +%FT%TZ)"
+<i># then find that line on the log host, not here</i></pre>
+<p>To send audit events too, set <code>active = yes</code> in
+<code>/etc/audit/plugins.d/syslog.conf</code> and restart auditd. On the log host, alert when a
+server goes quiet: silence is what a wiped or isolated machine sounds like.</p>
+</section>
+
+<section id="aide">
+<h2>file integrity</h2>
+<p>AIDE records a hash of every system file, then reports what differs. The database is only
+evidence if the attacker could not update it: keep a copy, or at least its hash, off the
+box.</p>
+<pre>apt install -y aide
+aideinit                                              <i># RHEL: aide --init</i>
+cp /var/lib/aide/aide.db.new /var/lib/aide/aide.db
+sha256sum /var/lib/aide/aide.db                       <i># record this elsewhere</i></pre>
+<pre><i># compare the system against the database</i>
+aide --check --config /etc/aide/aide.conf             <i># RHEL: aide --check</i>
+
+<i># after changes you made on purpose (upgrades, config edits): accept the new state</i>
+aide --update --config /etc/aide/aide.conf
+cp /var/lib/aide/aide.db.new /var/lib/aide/aide.db</pre>
+<p>A change you cannot tie to an upgrade or to your own edit is an incident until proven
+otherwise: go to <a href="0d-incident.html">0x0d</a>.</p>
+</section>
+
+<section id="packages">
+<h2>package verification</h2>
+<p>Compares installed files with the checksums the package shipped. Quick, and good at
+spotting a replaced <code>sshd</code> or <code>ls</code>. A rootkit can lie to these tools, so
+a clean result on a live system is a hint, and the same check from a rescue boot is the
+proof.</p>
+<pre><i># Debian, Ubuntu: lists files that differ from their package</i>
+debsums -c
+dpkg --verify
+
+<i># RHEL family: S size, 5 hash, M mode, U owner; "c" marks config files</i>
+rpm -Va | grep -v ' c '</pre>
+</section>
+
+<section id="logins">
+<h2>login history</h2>
+<pre>w                                   <i># now</i>
+last -Fai | head -30                <i># sessions, full timestamps, source address</i>
+lastb -Fai | head -30               <i># failed attempts</i>
+lastlog | grep -v 'Never'           <i># last login per account</i>
+
+<i># Debian 13 has none of the three. In their place:</i>
+apt install -y wtmpdb libpam-wtmpdb lastlog2 libpam-lastlog2
+last -Fai | head -30                <i># same command, new database, history starts now</i>
+lslogins --failed                   <i># in place of lastb</i>
+lastlog2                            <i># in place of lastlog</i>
+
+journalctl -u ssh --since -1d | grep -E 'Accepted|Failed|Invalid user'
+journalctl _COMM=sudo --since -7d | grep COMMAND | tail -20
+cat /var/log/sudo.log</pre>
+<p>Look for logins at odd hours, from new networks, to accounts that should never log in, and
+for gaps: a day with no entries at all is as suspicious as a strange one.</p>
+</section>
+
+<section id="changed">
+<h2>what changed</h2>
+<pre><i># system files changed in the last two days. ctime cannot be set back with touch.</i>
+find /etc /usr /opt /srv -xdev -type f -ctime -2 -ls 2&gt;/dev/null
+
+<i># what the package manager did</i>
+grep -E ' (install|upgrade|remove) ' /var/log/dpkg.log | tail -30
+dnf history</pre>
+<h3>/etc under version control</h3>
+<p>Every configuration change becomes a diff with a date and a name.</p>
+<pre>apt install -y etckeeper
+etckeeper commit "<var>harden sshd</var>"
+cd /etc &amp;&amp; git log --stat -5
+cd /etc &amp;&amp; git diff</pre>
+</section>
+
+<section id="lynis">
+<h2>lynis</h2>
+<p>An audit of the whole machine against common hardening practice. Use the score as a trend,
+and the suggestions as a to-do list you argue with.</p>
+<pre>lynis audit system
+grep -E 'warning|suggestion' /var/log/lynis-report.dat</pre>
+</section>
+
+</div>
+</div>
+</main>
+<footer class="foot">
+<a href="07-network.html" rel="prev">0x07 network</a>
+<a href="index.html">index</a>
+<a href="09-patching.html" rel="next">0x09 patching</a>
+</footer>
+</body>
+</html>

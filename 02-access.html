@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self';
+  img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>0x02 access | 0xmetal</title>
+<meta name="description" content="Accounts, sudo, PAM, service users, offboarding and
+  privilege audits on Linux servers.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+<a href="index.html">0xmetal</a>
+<span>0x02 access</span>
+</header>
+<main>
+<h1><span>0x02</span> access</h1>
+<p class="lede">Who exists on the box, what each of them can become, and how to take it away
+again in one pass.</p>
+
+<div class="cols">
+<nav class="toc" aria-label="on this page">
+<a href="#accounts">account audit</a>
+<a href="#root">the root account</a>
+<a href="#sudo">sudo</a>
+<a href="#passwords">passwords</a>
+<a href="#service">service users</a>
+<a href="#offboard">offboarding</a>
+<a href="#privilege">privilege audit</a>
+<a href="#sessions">sessions</a>
+</nav>
+<div class="doc">
+
+<section id="accounts">
+<h2>account audit</h2>
+<pre><i># UID 0 accounts: the answer must be exactly "root"</i>
+awk -F: '$3 == 0 {print $1}' /etc/passwd
+
+<i># accounts with an empty password: the answer must be nothing</i>
+awk -F: '$2 == "" {print $1}' /etc/shadow
+
+<i># accounts that can get a shell</i>
+awk -F: '$7 !~ /(nologin|false)$/ {print $1, $3, $7}' /etc/passwd
+
+<i># password state per account: L locked, P usable password, NP none</i>
+passwd -Sa
+
+<i># who is in the powerful groups</i>
+getent group sudo wheel adm docker lxd disk shadow</pre>
+<p><code>docker</code>, <code>lxd</code> and <code>disk</code> are root by another name. Treat
+membership exactly like sudo.</p>
+</section>
+
+<section id="root">
+<h2>the root account</h2>
+<p>Root never logs in over the network (<a href="01-ssh.html#sshd">sshd</a> refuses it). On
+bare metal keep a long random root password anyway, stored in your password manager and used
+only on the physical or BMC console. If you lock it, systemd's emergency shell refuses you on
+the day a disk fails to mount.</p>
+<pre>passwd root</pre>
+<pre class="v">passwd -S root              <i># P = usable password</i>
+sshd -T | grep -i permitrootlogin</pre>
+</section>
+
+<section id="sudo">
+<h2>sudo</h2>
+<h3>defaults <b class="t lock">lockout</b></h3>
+<p>Edit with <code>visudo</code> only: it refuses to save a file that would break sudo. Humans
+type their password. <code>NOPASSWD</code> for a person turns a stolen ssh key straight into
+root.</p>
+<pre>visudo -f /etc/sudoers.d/10-defaults</pre>
+<pre data-file="/etc/sudoers.d/10-defaults">Defaults use_pty
+Defaults logfile="/var/log/sudo.log"
+Defaults timestamp_timeout=5
+Defaults passwd_tries=3
+Defaults secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"</pre>
+<pre class="v">visudo -c
+sudo -l -U <var>neo</var></pre>
+
+<h3>one command for a service account</h3>
+<p>Name the full command with its arguments. Never grant an editor, a pager, an interpreter,
+<code>find</code>, <code>tar</code> or <code>systemctl</code> without arguments: each one can
+start a root shell.</p>
+<pre data-file="/etc/sudoers.d/20-deploy">
+deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart <var>myapp</var>.service</pre>
+
+<h3>restrict su</h3>
+<pre data-file="/etc/pam.d/su (uncomment or add)">
+auth required pam_wheel.so use_uid group=sudo</pre>
+</section>
+
+<section id="passwords">
+<h2>passwords</h2>
+<p>Length beats complexity rules, and forced rotation makes people choose worse passwords.
+Passwords here guard sudo and the console; ssh does not accept them at all.</p>
+<pre>apt install -y libpam-pwquality</pre>
+<pre data-file="/etc/security/pwquality.conf">minlen = 16
+dictcheck = 1
+usercheck = 1
+enforce_for_root</pre>
+<h3>lock out after repeated failures</h3>
+<pre data-file="/etc/security/faillock.conf">deny = 5
+fail_interval = 900
+unlock_time = 900</pre>
+<p>The file does nothing until PAM loads <code>pam_faillock</code>. RHEL has a switch for it.
+On Debian and Ubuntu it is a hand edit of the PAM stack: do that on the console with a root
+shell already open, because a typo there locks out everyone.</p>
+<pre><i># RHEL family</i>
+authselect enable-feature with-faillock</pre>
+<pre class="v">faillock --user <var>neo</var>
+faillock --user <var>neo</var> --reset</pre>
+</section>
+
+<section id="service">
+<h2>service users</h2>
+<p>One account per service, no shell, no password, no home under <code>/home</code>.</p>
+<pre>useradd --system --shell /usr/sbin/nologin --home-dir /var/lib/<var>myapp</var> \
+    --create-home <var>myapp</var>
+chmod 750 /var/lib/<var>myapp</var></pre>
+<pre class="v">getent passwd <var>myapp</var>
+passwd -S <var>myapp</var>             <i># L = no password login</i></pre>
+<p>Then confine the service itself: see
+<a href="06-systemd.html#sandbox">systemd sandboxing</a>.</p>
+</section>
+
+<section id="offboard">
+<h2>offboarding</h2>
+<p>Locking a password does not stop key logins. Expiring the account does. Do all of it, in
+this order, on every server.</p>
+<pre><i># 1. block new logins of every kind</i>
+usermod --lock --expiredate 1 <var>neo</var>
+
+<i># 2. end what is running now</i>
+pkill -KILL -u <var>neo</var>
+
+<i># 3. remove ways back in</i>
+rm -f /home/<var>neo</var>/.ssh/authorized_keys
+crontab -r -u <var>neo</var>
+atq
+gpasswd -d <var>neo</var> sudo
+
+<i># 4. find what they own outside their home before deleting the account</i>
+find / -xdev -user <var>neo</var> ! -path "/home/<var>neo</var>/*" -ls
+
+<i># 5. when the data is archived</i>
+userdel -r <var>neo</var></pre>
+<pre class="v">chage -l <var>neo</var>           <i># "Account expires" is in the past</i>
+pgrep -u <var>neo</var>           <i># prints nothing</i></pre>
+<p>Then rotate every shared secret that person could read: deploy keys, API tokens, database
+passwords, the BMC password.</p>
+</section>
+
+<section id="privilege">
+<h2>privilege audit</h2>
+<p>Save the output on a clean system and diff against it later. A new SUID binary or a new
+capability is how a foothold becomes root.</p>
+<pre><i># SUID and SGID binaries</i>
+find / -xdev -type f \( -perm -4000 -o -perm -2000 \) -ls
+
+<i># binaries holding capabilities</i>
+getcap -r / 2&gt;/dev/null
+
+<i># world-writable files, and world-writable directories without the sticky bit</i>
+find / -xdev -type f -perm -0002 -ls
+find / -xdev -type d -perm -0002 ! -perm -1000 -ls
+
+<i># files that belong to nobody</i>
+find / -xdev \( -nouser -o -nogroup \) -ls</pre>
+<pre><i># home directories closed to other users</i>
+chmod 750 /home/*</pre>
+</section>
+
+<section id="sessions">
+<h2>sessions</h2>
+<pre data-file="/etc/profile.d/10-timeout.sh">
+<i># idle shells log themselves out after 15 minutes</i>
+TMOUT=900
+readonly TMOUT
+export TMOUT</pre>
+<pre><i># who is logged in, from where, doing what</i>
+w
+<i># end one session by its terminal</i>
+pkill -KILL -t <var>pts/3</var></pre>
+</section>
+
+</div>
+</div>
+</main>
+<footer class="foot">
+<a href="01-ssh.html" rel="prev">0x01 ssh</a>
+<a href="index.html">index</a>
+<a href="03-firewall.html" rel="next">0x03 firewall</a>
+</footer>
+</body>
+</html>

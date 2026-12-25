@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self';
+  img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>0x06 systemd | 0xmetal</title>
+<meta name="description" content="systemd units, the journal, service sandboxing, credentials,
+  timers and a cron audit.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+<a href="index.html">0xmetal</a>
+<span>0x06 systemd</span>
+</header>
+<main>
+<h1><span>0x06</span> systemd</h1>
+<p class="lede">Every service gets its own user, its own view of the filesystem, and only the
+system calls it needs. systemd does this with a dozen lines in the unit file.</p>
+
+<div class="cols">
+<nav class="toc" aria-label="on this page">
+<a href="#units">units</a>
+<a href="#journal">journal</a>
+<a href="#sandbox">sandboxed service</a>
+<a href="#score">score and tighten</a>
+<a href="#creds">credentials</a>
+<a href="#dropin">harden a packaged unit</a>
+<a href="#timers">timers</a>
+<a href="#cron">cron audit</a>
+</nav>
+<div class="doc">
+
+<section id="units">
+<h2>units</h2>
+<pre>systemctl status <var>unit</var>
+systemctl restart <var>unit</var>            <i># reload: re-read config, keep connections</i>
+systemctl enable --now <var>unit</var>       <i># start now and at every boot</i>
+systemctl disable --now <var>unit</var>
+systemctl mask <var>unit</var>               <i># cannot be started by anything, until unmask</i>
+
+systemctl --failed
+systemctl list-units --type=service --state=running
+systemctl list-unit-files --state=enabled
+systemctl list-sockets              <i># sockets systemd listens on for services</i>
+
+systemctl cat <var>unit</var>                <i># the unit and its drop-ins, merged</i>
+systemctl show <var>unit</var> -p User -p ExecStart -p Environment
+systemd-analyze verify /etc/systemd/system/<var>unit</var>.service</pre>
+</section>
+
+<section id="journal">
+<h2>journal</h2>
+<pre>journalctl -u <var>unit</var> -f                 <i># follow</i>
+journalctl -u <var>unit</var> -b -n 200 --no-pager
+journalctl -p err -b                    <i># errors since boot</i>
+journalctl -b -1                        <i># the previous boot</i>
+journalctl -k                           <i># kernel messages</i>
+journalctl --since "<var>1 hour ago</var>" --until "<var>10 min ago</var>"
+journalctl _UID=<var>1000</var>
+journalctl -o json-pretty -n 1</pre>
+<pre data-file="/etc/systemd/journald.conf.d/10-retention.conf">[Journal]
+Storage=persistent
+SystemMaxUse=<var>2G</var>
+MaxRetentionSec=<var>90day</var>
+ForwardToSyslog=yes</pre>
+<pre>systemctl restart systemd-journald</pre>
+<pre class="v">journalctl --disk-usage
+journalctl --verify                     <i># detects corrupted journal files</i></pre>
+<p>Logs kept only on this machine belong to whoever has root on it. Send a copy away: see
+<a href="08-audit.html#offbox">off-box logs</a>.</p>
+</section>
+
+<section id="sandbox">
+<h2>sandboxed service</h2>
+<p>A starting point for a network daemon. If the service is compromised, the attacker lands as
+an unprivileged user in a read-only system with no devices, no other users' files and no way
+to gain privileges.</p>
+<pre data-file="/etc/systemd/system/myapp.service">[Unit]
+Description=<var>myapp</var>
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=<var>myapp</var>
+Group=<var>myapp</var>
+ExecStart=<var>/opt/myapp/bin/myapp --config /etc/myapp/config.toml</var>
+Restart=on-failure
+RestartSec=5
+
+<i># the only places it may write: /var/lib/myapp and /var/log/myapp</i>
+StateDirectory=<var>myapp</var>
+LogsDirectory=<var>myapp</var>
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+UMask=0077
+
+<i># no way up</i>
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=yes
+
+<i># no view of the kernel or of other processes</i>
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+<i># network and system calls: only what a normal service uses</i>
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+<i># a runaway process cannot take the machine with it</i>
+MemoryMax=<var>2G</var>
+TasksMax=<var>512</var>
+LimitNOFILE=<var>65536</var>
+
+[Install]
+WantedBy=multi-user.target</pre>
+<pre>systemctl daemon-reload
+systemctl enable --now <var>myapp</var></pre>
+<pre class="v">systemctl status <var>myapp</var>
+<i># a throwaway unit with the same protection: must fail, "Read-only file system"</i>
+systemd-run -p ProtectSystem=strict -t touch /etc/x</pre>
+<h3>what breaks</h3>
+<ul>
+<li><code>MemoryDenyWriteExecute</code>: JIT runtimes (Node.js, Java, .NET, PyPy) refuse to
+start. Remove it for those.</li>
+<li>Ports below 1024: set both <code>CapabilityBoundingSet</code> and
+<code>AmbientCapabilities</code> to <code>CAP_NET_BIND_SERVICE</code>.</li>
+<li>Extra writable paths: add <code>ReadWritePaths=<var>/srv/data</var></code>.</li>
+<li>Exit status <code>226/NAMESPACE</code> means a path named in the unit does not exist.
+<code>31/SYS</code> in the journal means the syscall filter killed it: find the call with
+<code>journalctl -k | grep -i seccomp</code> or <code>ausearch -m SECCOMP</code>.</li>
+</ul>
+</section>
+
+<section id="score">
+<h2>score and tighten</h2>
+<pre><i># exposure score per service, 0 (locked down) to 10 (wide open)</i>
+systemd-analyze security
+<i># line by line for one unit, with what each missing setting would buy</i>
+systemd-analyze security <var>myapp</var>.service</pre>
+<p>Work down from the top of the first list. Internet-facing services first, then anything
+that parses untrusted input.</p>
+</section>
+
+<section id="creds">
+<h2>credentials</h2>
+<p>Environment variables leak: they show in <code>systemctl show</code>, in
+<code>/proc/<var>pid</var>/environ</code>, in crash reports and to every child process.
+systemd can hand a secret to one service as a file that only that service can read. This
+needs systemd 250 or later (<code>systemctl --version</code>): Debian 12 and Ubuntu 24.04
+have it, Ubuntu 22.04 does not.</p>
+<pre>install -d -m 700 /etc/credstore.encrypted
+<i># type or paste the secret, end with Ctrl-D. It is encrypted with a host key (and TPM).</i>
+systemd-creds encrypt --name=<var>api_key</var> - /etc/credstore.encrypted/<var>api_key</var></pre>
+<pre data-file="/etc/systemd/system/myapp.service ([Service] section)">
+LoadCredentialEncrypted=<var>api_key</var>:/etc/credstore.encrypted/<var>api_key</var></pre>
+<p>The service reads the plaintext from the file
+<code>$CREDENTIALS_DIRECTORY/<var>api_key</var></code>. It exists in memory only while the
+service runs.</p>
+</section>
+
+<section id="dropin">
+<h2>harden a packaged unit</h2>
+<p>Do not edit files under <code>/usr/lib/systemd</code>: package upgrades overwrite them. Add
+a drop-in, a few directives at a time, and restart after each batch.</p>
+<pre>systemctl edit <var>nginx</var></pre>
+<pre data-file="/etc/systemd/system/nginx.service.d/override.conf">[Service]
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes</pre>
+<pre class="v">systemctl restart <var>nginx</var> &amp;&amp; systemctl is-active <var>nginx</var>
+systemd-analyze security <var>nginx</var>.service | tail -1</pre>
+</section>
+
+<section id="timers">
+<h2>timers</h2>
+<p>Prefer timers to cron: the job runs with the same sandbox and resource limits as any other
+unit, its output lands in the journal, and a missed run is caught up after downtime. A
+timer starts the service of the same name. This pair runs the
+<a href="0b-backup.html#restic">restic backup</a>.</p>
+<pre data-file="/etc/systemd/system/backup.service">[Unit]
+Description=nightly backup
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/root/.restic-env
+<i># a system service has no HOME, so give restic a cache directory</i>
+Environment=RESTIC_CACHE_DIR=/var/cache/restic
+CacheDirectory=restic
+ExecStart=/usr/bin/restic backup /etc /home /root /srv /var/backups \
+    /var/lib/<var>myapp</var> --one-file-system --exclude-caches --tag nightly</pre>
+<pre data-file="/etc/systemd/system/backup.timer">[Unit]
+Description=nightly backup
+
+[Timer]
+OnCalendar=*-*-* 03:15:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target</pre>
+<pre>systemd-analyze calendar "*-*-* 03:15:00"     <i># when will it fire next</i>
+systemctl daemon-reload
+systemctl enable --now backup.timer
+systemctl start backup.service                <i># run it once now</i></pre>
+<pre class="v">systemctl list-timers --all
+journalctl -u backup.service -n 50</pre>
+</section>
+
+<section id="cron">
+<h2>cron audit</h2>
+<p>Cron is a favourite place to hide persistence. Know every entry.</p>
+<pre>for u in $(cut -d: -f1 /etc/passwd); do
+    crontab -l -u "$u" 2&gt;/dev/null | grep -v '^#' | sed "s/^/$u: /"
+done
+ls -la /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly
+cat /etc/crontab
+atq</pre>
+<pre><i># only root may have a crontab</i>
+echo root &gt; /etc/cron.allow
+chmod 600 /etc/cron.allow</pre>
+<pre class="v"><i># not allowed to use this program</i>
+sudo -u <var>neo</var> crontab -l</pre>
+</section>
+
+</div>
+</div>
+</main>
+<footer class="foot">
+<a href="05-disks.html" rel="prev">0x05 disks</a>
+<a href="index.html">index</a>
+<a href="07-network.html" rel="next">0x07 network</a>
+</footer>
+</body>
+</html>

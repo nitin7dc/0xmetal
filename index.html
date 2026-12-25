@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self';
+  img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>0xmetal: a security-first Linux server cheatsheet</title>
+<meta name="description" content="Commands and configs for hardening and running bare metal
+  Linux servers. No JavaScript, no trackers, no third-party requests.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+
+<header class="mast">
+<p class="prompt"><b>neo@laptop</b>:~$ ssh neo@0xmetal</p>
+<h1 data-text="0xmetal">0xmetal</h1>
+<p class="lede">A security-first cheatsheet for Linux servers you can physically touch:
+hardening, operating, and recovering them. Every change comes with the command that proves
+it worked.</p>
+<p>No JavaScript, no trackers, no third-party requests. It works offline, prints clean, and
+reads fine in lynx. Search is Ctrl-F.</p>
+</header>
+
+<section id="rules">
+<h2>house rules</h2>
+<ul>
+<li>Deny by default. Open what you can name and justify, nothing else.</li>
+<li>Verify every change. A setting you did not check is a setting you do not have.</li>
+<li>Keep a second root session open while you touch ssh, the firewall, PAM or sudo. Close it
+only after a fresh login works.</li>
+<li>Keep an out-of-band way in (BMC console, KVM, provider rescue) and test it before you
+need it.</li>
+<li>Keys, not passwords. Hardware-backed keys where you can.</li>
+<li>Give each human and each service the least privilege that does the job.</li>
+<li>Ship logs off the box. Root on the box can rewrite anything stored on the box.</li>
+<li>A backup you have not restored is a rumour.</li>
+<li>Patch on a schedule, and out of schedule when it is remote and unauthenticated.</li>
+<li>Read a command before you run it. That includes every command on this site.</li>
+</ul>
+</section>
+
+<section id="legend">
+<h2>how to read a block</h2>
+<p>Commands run as root on the server unless the block says otherwise. Targets are Debian 12+
+and Ubuntu 22.04+; RHEL-family differences (Rocky, Alma) are called out where they matter.</p>
+<pre><i># a comment</i>
+systemctl restart <var>unit</var>     <i># cyan is a placeholder: replace it</i></pre>
+<pre class="w"><i># runs on your laptop, not on the server</i>
+ssh <var>neo</var>@<var>host</var></pre>
+<pre data-file="/etc/example.conf"><i># the contents of a file, with its path above</i>
+Setting yes</pre>
+<pre class="v"><i># proves the change is live; run it every time</i>
+sshd -T | grep -i passwordauthentication</pre>
+<ul class="key">
+<li><b class="t lock">lockout</b>can cut off your own access. Second session, tested
+out-of-band path, then proceed.</li>
+<li><b class="t wipe">destroys data</b>irreversible. Check the device name twice.</li>
+<li><b class="t down">reboot</b><b class="t down">outage</b>costs availability. Schedule
+it.</li>
+</ul>
+</section>
+
+<section id="map">
+<h2>sections</h2>
+<ol class="map">
+<li><a href="00-first-boot.html"><b>0x00</b>first boot</a>
+<span>inventory, provider leftovers, updates, time, admin user, attack surface</span></li>
+<li><a href="01-ssh.html"><b>0x01</b>ssh</a>
+<span>keys, hardware keys, sshd hardening, certificates, jump hosts, fail2ban, revoking</span></li>
+<li><a href="02-access.html"><b>0x02</b>access</a>
+<span>accounts, sudo, PAM, password policy, service users, offboarding, SUID audit</span></li>
+<li><a href="03-firewall.html"><b>0x03</b>firewall</a>
+<span>nftables default deny, safe apply with auto-rollback, rate limits, egress, ufw</span></li>
+<li><a href="04-kernel.html"><b>0x04</b>kernel</a>
+<span>sysctl, module blacklist, boot parameters, GRUB password, core dumps, AppArmor,
+SELinux</span></li>
+<li><a href="05-disks.html"><b>0x05</b>disks</a>
+<span>SMART, LUKS, remote unlock, mdadm RAID, LVM, mount options, secure erase</span></li>
+<li><a href="06-systemd.html"><b>0x06</b>systemd</a>
+<span>units, journal, service sandboxing, credentials, timers, cron audit</span></li>
+<li><a href="07-network.html"><b>0x07</b>network</a>
+<span>interfaces, safe network changes, WireGuard management plane, DNS, packet capture</span></li>
+<li><a href="08-audit.html"><b>0x08</b>audit</a>
+<span>auditd rules, off-box logs, AIDE file integrity, package verification, lynis</span></li>
+<li><a href="09-patching.html"><b>0x09</b>patching</a>
+<span>unattended security updates, restarts, CVE lookup, repo trust, rollback, reboots</span></li>
+<li><a href="0a-secrets.html"><b>0x0a</b>secrets</a>
+<span>generating, age, signatures, checksums, TLS inspection, leak hunting, signing keys</span></li>
+<li><a href="0b-backup.html"><b>0x0b</b>backup</a>
+<span>restic, append-only repositories, database dumps, restore drills, rescue and
+chroot</span></li>
+<li><a href="0c-hardware.html"><b>0x0c</b>hardware</a>
+<span>inventory, BMC and IPMI lockdown, firmware, Secure Boot, TPM, USB, burn-in,
+decommission</span></li>
+<li><a href="0d-incident.html"><b>0x0d</b>incident</a>
+<span>contain, capture volatile state, hunt persistence, evidence, rebuild, rotate</span></li>
+<li><a href="0e-triage.html"><b>0x0e</b>triage</a>
+<span>the first 60 seconds, CPU, memory, disk I/O, a dead service, why it rebooted</span></li>
+<li><a href="0f-containers.html"><b>0x0f</b>containers</a>
+<span>the Docker socket, the firewall bypass, daemon hardening, run flags, image hygiene</span></li>
+</ol>
+</section>
+
+<section id="first-hour">
+<h2>the first hour on a new box</h2>
+<p>In this order. Each step assumes the one before it.</p>
+<ol>
+<li>Log in on the console or over ssh and look before you touch:
+<a href="00-first-boot.html#inventory">inventory</a> and
+<a href="00-first-boot.html#leftovers">provider leftovers</a>.</li>
+<li><a href="00-first-boot.html#update">Update everything</a>, reboot into the new kernel.</li>
+<li>Create <a href="00-first-boot.html#admin">your admin user</a> with your key. Log in as that
+user from a new terminal.</li>
+<li><a href="01-ssh.html#sshd">Harden sshd</a>: no root login, no passwords. Verify from a
+new terminal.</li>
+<li>Load the <a href="03-firewall.html#ruleset">default-deny firewall</a> with the
+<a href="03-firewall.html#apply">auto-rollback</a> armed.</li>
+<li>Turn on <a href="09-patching.html#auto">automatic security updates</a>.</li>
+<li>Apply the <a href="04-kernel.html#sysctl">sysctl baseline</a> and the
+<a href="04-kernel.html#modules">module blacklist</a>.</li>
+<li>Lock down the <a href="0c-hardware.html#bmc">BMC</a>. It is a second computer with root
+on the first.</li>
+<li>Start <a href="08-audit.html#auditd">auditd</a> and
+<a href="08-audit.html#offbox">ship logs off the box</a>.</li>
+<li>Configure <a href="0b-backup.html#restic">backups</a> and
+<a href="0b-backup.html#drill">restore one file</a> to prove them.</li>
+</ol>
+</section>
+
+</main>
+<footer class="foot">
+<span>MIT licensed. Fork it, fix it, run your own copy.</span>
+<span>Not advice for your threat model. Read before you run.</span>
+</footer>
+</body>
+</html>
