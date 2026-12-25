@@ -3,6 +3,12 @@
 A security-first cheatsheet for running Linux on bare metal: hardening, operating and
 recovering servers you can physically touch.
 
+Read it at **https://0xmetal.pages.dev**
+
+![The 0xmetal index page](.github/screenshots/index.png)
+
+![Applying a firewall with an auto-rollback timer](.github/screenshots/firewall.png)
+
 Plain HTML and one stylesheet. No JavaScript, no build step, no trackers, no fonts or
 images fetched from anywhere. Open `index.html` from disk and it works.
 
