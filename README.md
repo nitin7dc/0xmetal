@@ -23,7 +23,7 @@ matter.
 ## Read it
 
 ```sh
-git clone <this repo> && cd 0xmetal
+git clone https://github.com/nitin7dc/0xmetal.git && cd 0xmetal
 open index.html                      # or xdg-open, or lynx
 python3 -m http.server 8000          # if you prefer http://localhost:8000
 ```
